@@ -1,6 +1,7 @@
 """Per-user connector lifecycle for the terminal client. No system service required."""
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import time
 import urllib.error
 
 from .client import ApiClient, RMLinkError
+from .endpoint import LockUnavailable, file_lock
 from .state import default_directory
 
 
@@ -57,7 +59,7 @@ def run_powershell_script(script, arguments=(), timeout=20):
 
 
 class LocalService:
-    def __init__(self, directory=None, api_port=3243):
+    def __init__(self, directory=None, api_port=None):
         self.directory = Path(directory) if directory else default_directory()
         self.api_port = api_port
         # Keep logs shared with ordinary terminals; packaged hosts virtualize AppData.
@@ -70,17 +72,29 @@ class LocalService:
 
     def status(self):
         try:
-            return self.client(timeout=1).request('GET', '/v1/status')
+            client = self.client(timeout=1)
+            status = client.request('GET', '/v1/status')
         except (FileNotFoundError, urllib.error.URLError, TimeoutError, ConnectionError):
             return None
-        except RMLinkError as error:
-            raise ClientError('本机端口已有服务，但凭据不匹配；请运行 rmlink doctor 检查') from error
+        except (RMLinkError, ValueError, http.client.HTTPException) as error:
+            if self.api_port is not None:
+                raise ClientError('指定端口的服务响应或凭据不匹配，请运行 rmlink doctor 检查') from error
+            return None
+        if isinstance(status, dict) and isinstance(status.get('devices'), list):
+            status.setdefault('api_port', client.port)
+            return status
+        if self.api_port is not None:
+            raise ClientError('指定端口返回了无效的 RMLink 状态')
+        return None
 
     def request(self, method, path, body=None):
         return self.client().request(method, path, body)
 
     def command(self):
-        args = ['--state-dir', str(self.directory), '--api-port', str(self.api_port), 'serve']
+        args = ['--state-dir', str(self.directory)]
+        if self.api_port is not None:
+            args.extend(['--api-port', str(self.api_port)])
+        args.append('serve')
         if getattr(sys, 'frozen', False):
             executable = Path(sys.executable).with_name('RMLinkConnector.exe')
             if not executable.is_file():
@@ -90,33 +104,11 @@ class LocalService:
 
     @contextlib.contextmanager
     def startup_lock(self):
-        self.directory.mkdir(parents=True, exist_ok=True)
-        with (self.directory / 'client-start.lock').open('a+b') as handle:
-            # Locking beyond EOF is supported on Windows. Do not write the
-            # locked byte before acquiring it: a concurrent launcher may own it.
-            handle.seek(0)
-            if os.name == 'nt':
-                import msvcrt
-                deadline = time.monotonic() + 15
-                while True:
-                    try:
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise ClientError('另一个客户端正在启动服务，请稍后重试')
-                        time.sleep(.1)
-                try:
-                    yield
-                finally:
-                    handle.seek(0); msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(handle, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+        try:
+            with file_lock(self.directory / 'client-start.lock', timeout=15):
+                yield
+        except LockUnavailable as error:
+            raise ClientError('另一个客户端正在启动服务，请稍后重试') from error
 
     def start(self):
         current = self.status()

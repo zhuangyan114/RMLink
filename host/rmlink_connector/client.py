@@ -14,6 +14,7 @@ class RMLinkError(RuntimeError):
         self.status=status; self.code=result.get('code','HttpError'); self.details=result
 
 from .state import State
+from .endpoint import read_api_port
 
 
 class ApiClient:
@@ -23,15 +24,16 @@ class ApiClient:
         return self.request('POST','/v1/transport',{'device_id':device_id,'transport':transport})
     def device_health(self,device_id):return self.request('GET',f'/v1/devices/{device_id}/health')
 
-    def __init__(self, directory=None, port=3243, timeout=30):
+    def __init__(self, directory=None, port=None, timeout=30):
         for attempt in range(25):
             try:
-                self.token = State(directory, create=False).data['token']
+                state = State(directory, create=False)
+                self.token = state.data['token']
                 break
             except FileNotFoundError:
                 if attempt == 24: raise
                 time.sleep(.2)
-        self.port, self.session = port, None
+        self.port, self.session = read_api_port(state.directory) if port is None else port, None
         self.timeout = timeout
         self._stop=threading.Event(); self._heartbeat=None
 

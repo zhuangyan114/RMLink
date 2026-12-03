@@ -6,6 +6,7 @@
 #include "rmlink.h"
 #include <windows.h>
 #include <winhttp.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -48,11 +49,37 @@ static int call_path(rm_client *c,const char *method,const char *path,const char
     if(!error) { buffer[used]=0;if(out && capacity>=used+1)memcpy(out,buffer,used+1);else error=-122; }
     free(buffer);WinHttpCloseHandle(r);WinHttpCloseHandle(conn);return error?error:(int)status;
 }
+static bool read_state_file(const char *name,char *data,size_t capacity) {
+    char path[2048];DWORD n=GetEnvironmentVariableA("USERPROFILE",path,sizeof(path));
+    if(!n || n>=sizeof(path))return false;
+    int suffix=snprintf(path+n,sizeof(path)-n,"\\.rmlink\\%s",name);
+    if(suffix<0 || (size_t)suffix>=sizeof(path)-n)return false;
+    FILE *f=fopen(path,"rb");if(!f)return false;
+    size_t used=fread(data,1,capacity-1,f);fclose(f);data[used]=0;
+    return true;
+}
+static unsigned long endpoint_field(const char *data,const char *key) {
+    const char *value=strstr(data,key);
+    if(!value || !(value=strchr(value,':')))return 0;
+    do {value++;} while(isspace((unsigned char)*value));
+    if(!isdigit((unsigned char)*value))return 0;
+    char *end;
+    unsigned long number=strtoul(value,&end,10);
+    while(isspace((unsigned char)*end))end++;
+    return (*end==',' || *end=='}')?number:0;
+}
+static INTERNET_PORT discover_api_port(void) {
+    char data[256];
+    if(read_state_file("service-endpoint.json",data,sizeof(data)) &&
+       endpoint_field(data,"\"version\"")==1) {
+        unsigned long port=endpoint_field(data,"\"port\"");
+        if(port>=1 && port<=65535)return (INTERNET_PORT)port;
+    }
+    return 3243;
+}
 static bool token_from_state(char *token,size_t capacity) {
-    char path[2048];DWORD n=GetEnvironmentVariableA("USERPROFILE",path,sizeof(path)-32);
-    if(!n || n>=sizeof(path)-32)return false;
-    strcat(path,"\\.rmlink\\connector.json");FILE *f=fopen(path,"rb");if(!f)return false;
-    char data[16385];size_t used=fread(data,1,sizeof(data)-1,f);fclose(f);data[used]=0;
+    char data[16385];
+    if(!read_state_file("connector.json",data,sizeof(data)))return false;
     char *p=strstr(data,"\"token\"");if(!p || !(p=strchr(p,':')) || !(p=strchr(p,'\"')))return false;
     char *end=strchr(++p,'\"');if(!end || (size_t)(end-p)>=capacity)return false;
     memcpy(token,p,(size_t)(end-p));token[end-p]=0;return true;
@@ -70,7 +97,7 @@ rm_client *rm_open(const char *device,uint16_t port,const char *provided) {
     char token[80];if(provided) { if(strlen(provided)>=sizeof(token))return NULL;strcpy(token,provided); }
     else if(!token_from_state(token,sizeof(token)))return NULL;
     if(!*token || strspn(token,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")!=strlen(token))return NULL;
-    rm_client *c=calloc(1,sizeof(*c));if(!c)return NULL;c->port=port?port:3243;
+    rm_client *c=calloc(1,sizeof(*c));if(!c)return NULL;c->port=port?port:discover_api_port();
     InitializeSRWLock(&c->cursor_lock);
     char auth[160];snprintf(auth,sizeof(auth),"Authorization: Bearer %s",token);memset(token,0,sizeof(token));wide(auth,c->auth,160);
     c->http=WinHttpOpen(L"RMLink SDK/1",WINHTTP_ACCESS_TYPE_NO_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);

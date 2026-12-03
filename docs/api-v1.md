@@ -1,6 +1,8 @@
 # RMLink 公开 API（v1）与 SDK
 
-本机连接服务启动后，在 `http://127.0.0.1:3243/v1` 提供控制与二进制流接口。客户端使用 `Bearer` Token 鉴权（保存在当前用户受 ACL 保护的 `%USERPROFILE%\.rmlink\connector.json`，公开 SDK 会自动读取，不要把 Token 写进日志或暴露给外部网页）。
+本机连接服务默认在 `http://127.0.0.1:3243/v1` 提供控制与二进制流接口。端口被系统保留或占用时，服务依次尝试 `13243`、`23243`、`33243`、`43243`，最后由系统分配可用端口。服务启动后将实际端口写入同一状态目录下的 `service-endpoint.json`（格式为 `{"version": 1, "port": 13243}`）。SDK 默认从该文件读取端口，兼容缺少发现文件的旧版 `3243` 服务。
+
+客户端使用 `Bearer` Token 鉴权（保存在当前用户受 ACL 保护的 `%USERPROFILE%\.rmlink\connector.json`，公开 SDK 会自动读取，不要把 Token 写进日志或暴露给外部网页）。
 
 > 标准无线 CMSIS-DAP 由 OpenOCD 直连探针 TCP `3241`，不经过本机 HTTP 接口；本页对应增强模式（`probe: "rmlink"`）和第三方 SDK 接入。完整烧录线协议见 [缓存烧录协议](buffered-flash-protocol.md)，录制文件格式见 [录制格式](recording-format.md)，目标范围见 [统一目标算法包](shared-target-package.md)。
 

@@ -15,6 +15,7 @@ typedef struct rm_client rm_client;
 /* Callback bytes are borrowed until return; copy to retain. Return nonzero to stop. */
 typedef int (*rm_record_callback)(uint64_t cursor,const uint8_t *frame,size_t length,void *context);
 /* token=NULL loads the current user's protected .rmlink/connector.json.
+ * api_port=0 discovers the local service port, with 3243 as the legacy default.
  * device_id=NULL creates a discovery-only client, with no target/session claim.
  */
 RM_API rm_client *rm_open(const char *device_id,uint16_t api_port,const char *token);

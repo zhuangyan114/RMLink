@@ -1,11 +1,14 @@
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
+from pathlib import Path
 
 from .client import ApiClient
+from .endpoint import LockUnavailable, file_lock, publish_endpoint
 from .service import Connector
-from .state import State
+from .state import State, default_directory
 from .recording_reader import inspect_recording
 from .recording_audit import audit_recording
 
@@ -24,23 +27,29 @@ async def serve(args):
         else:
             loop.default_exception_handler(context)
     loop.set_exception_handler(loop_error)
-    connector = Connector(State(args.state_dir))
-    try:
-        port = await connector.start(args.api_port)
-        print(json.dumps({'ready': True, 'api_port': port}), flush=True)
-        await connector.stopping.wait()
-    finally: await connector.close()
+    directory = Path(args.state_dir or default_directory())
+    with file_lock(directory / 'connector-service.lock'), contextlib.ExitStack() as stack:
+        connector = Connector(State(directory))
+        try:
+            port = await connector.start(args.api_port)
+            stack.enter_context(publish_endpoint(directory, port))
+            print(json.dumps({'ready': True, 'api_port': port}), flush=True)
+            await connector.stopping.wait()
+        finally:
+            await connector.close()
 
 
 def main():
     parser = argparse.ArgumentParser(
         description='RMLink background connector service (use `rmlink` for interactive/CLI management)')
     parser.add_argument('--state-dir')
-    parser.add_argument('--api-port', type=int, default=3243)
+    parser.add_argument('--api-port', type=int, help='Use a specific local API port instead of automatic selection')
     parser.add_argument('command', choices=['serve', 'status', 'devices', 'pair', 'stop','inspect-recording'])
     parser.add_argument('device_id', nargs='?')
     parser.add_argument('--anomalies',action='store_true',help='Offline sample validity and sequence diagnostics for inspect-recording')
     args = parser.parse_args()
+    if args.api_port is not None and not 0 <= args.api_port <= 65535:
+        parser.error('--api-port must be in 0–65535')
     if args.command=='inspect-recording':
         if not args.device_id:parser.error('inspect-recording requires a file path')
         try:result=audit_recording(args.device_id) if args.anomalies else inspect_recording(args.device_id)
@@ -50,6 +59,7 @@ def main():
     if args.command == 'serve':
         try: asyncio.run(serve(args))
         except KeyboardInterrupt: pass
+        except LockUnavailable: parser.exit(1, 'RMLink Connector is already running for this state directory.\n')
         return
     client = ApiClient(args.state_dir, args.api_port)
     if args.command in ('status', 'devices'):

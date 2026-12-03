@@ -23,7 +23,7 @@ def shared_global(target, defaults=False):
     target.add_argument('--no-color', action='store_true', default=False if defaults else argparse.SUPPRESS,
                         help='关闭颜色')
     target.add_argument('--state-dir', default=default, help=argparse.SUPPRESS)
-    target.add_argument('--api-port', type=int, default=3243 if defaults else argparse.SUPPRESS, help=argparse.SUPPRESS)
+    target.add_argument('--api-port', type=int, default=default, help=argparse.SUPPRESS)
 
 
 def shared_device(target, defaults=False):
@@ -136,7 +136,7 @@ def parser():
 
 
 def validate_args(args):
-    if not 1 <= args.api_port <= 65535:
+    if args.api_port is not None and not 1 <= args.api_port <= 65535:
         raise ClientError('端口需为 1–65535', 2)
     if args.preview and args.command is not None:
         raise ClientError('--preview 不能与子命令同时使用', 2)
@@ -280,7 +280,9 @@ def _handle_service(args, controller, terminal):
     if action == 'restart':
         controller.runtime.stop()
     status = controller.runtime.start() if action in ('start', 'restart') else controller.runtime.status()
-    return dict(running=bool(status), version=status.get('version') if status else None)
+    if status:
+        return dict(running=True, version=status.get('version'), api_port=status.get('api_port'))
+    return dict(running=False, version=None)
 
 
 def _handle_logs(args, controller, terminal):

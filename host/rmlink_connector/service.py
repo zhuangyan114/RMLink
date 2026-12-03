@@ -1,8 +1,10 @@
 """Discovery, paired-device connection and local enhanced debugging API."""
 import asyncio
 import contextlib
+import errno
 import hmac
 import json
+import logging
 import time
 import uuid
 import struct
@@ -12,6 +14,7 @@ from . import __version__
 from .broker import Broker, PRIORITIES
 from .discovery import Device, discover
 from .state import State
+from .endpoint import API_PORT_CANDIDATES
 from .transport import TcpTransport
 from .usb_transport import UsbTransport
 from .target import TargetEngine, TargetAccessError
@@ -32,6 +35,7 @@ class Connector:
         self.state = state or State()
         self.devices, self.brokers, self.sessions = {}, {}, {}
         self.api = None
+        self.api_port = None
         self.stopping = asyncio.Event()
         self.background = None
         self.loop_monitor = None
@@ -212,11 +216,22 @@ class Connector:
         broker=self.brokers.get(session['device_id'])
         if broker:await broker.release(sid)
 
-    async def start(self, api_port=3243):
-        self.api = await asyncio.start_server(self.handle_http, '127.0.0.1', api_port, limit=16384)
+    async def start(self, api_port=None):
+        ports = API_PORT_CANDIDATES if api_port is None else (api_port,)
+        for port in ports:
+            try:
+                self.api = await asyncio.start_server(self.handle_http, '127.0.0.1', port, limit=16384)
+                break
+            except OSError as error:
+                # asyncio may wrap Winsock errors in a new OSError without winerror.
+                if (api_port is not None or port == 0 or
+                        error.errno not in (errno.EACCES, errno.EADDRINUSE, 10013, 10048)):
+                    raise
+                logging.warning('Local API port %d unavailable: %s', port, error)
         self.background = asyncio.create_task(self.upkeep())
         self.loop_monitor = asyncio.create_task(monitor_event_loop())
-        return self.api.sockets[0].getsockname()[1]
+        self.api_port = self.api.sockets[0].getsockname()[1]
+        return self.api_port
 
     def snapshot(self):
         devices = []
@@ -242,7 +257,8 @@ class Connector:
                 board_link=self.board_links.get(key),
                 owner=broker.owner if broker else None,
             ))
-        return {'version': __version__, 'discovery_error': self.scan_error,
+        return {'version': __version__, 'api_port': self.api_port,
+                'discovery_error': self.scan_error,
                 'connection_errors': self.connection_errors, 'devices': devices}
 
     async def route(self, method, path, body):
