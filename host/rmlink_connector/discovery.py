@@ -4,7 +4,9 @@ Discovery is not device authentication. This prototype pairs probes explicitly
 on the user's trusted hotspot and pins their identity. It sends no Wi-Fi secrets.
 """
 import asyncio
+import ctypes
 from dataclasses import dataclass, asdict
+import os
 import socket
 import struct
 
@@ -93,39 +95,133 @@ async def verify_probe(hostname, address, port):
     finally: await transport.close()
 
 
-async def discover(seconds=2, existing=None):
-    queue = asyncio.Queue(maxsize=64)
+def _windows_ipv4_addresses():
+    """Return active non-loopback IPv4 interface addresses via GetIpAddrTable."""
+    if os.name != 'nt':
+        return set()
+    try:
+        iphlpapi = ctypes.WinDLL('iphlpapi')
+        size = ctypes.c_uint32(0)
+        # ERROR_INSUFFICIENT_BUFFER = 122
+        if iphlpapi.GetIpAddrTable(None, ctypes.byref(size), False) not in (0, 122) or size.value < 4:
+            return set()
+        buf = ctypes.create_string_buffer(size.value)
+        if iphlpapi.GetIpAddrTable(buf, ctypes.byref(size), False) != 0:
+            return set()
+        count = struct.unpack_from('<I', buf, 0)[0]
+        result = set()
+        for i in range(count):
+            offset = 4 + i * 24
+            if offset + 24 > size.value:
+                break
+            addr_raw, _index, _mask, _bcast, _reasm, _unused, wtype = struct.unpack_from('<4sIIIIHH', buf, offset)
+            if wtype & 0x00c0:  # MIB_IPADDR_DELETED (0x40) | MIB_IPADDR_DISCONNECTED (0x80)
+                continue
+            ip = socket.inet_ntoa(addr_raw)
+            if ip != '0.0.0.0' and not ip.startswith('127.'):
+                result.add(ip)
+        return result
+    except OSError:
+        return set()
+
+
+async def discover(seconds=1.5, existing=None):
+    queue = asyncio.Queue(maxsize=128)
     query_name = b''.join(bytes([len(label)]) + label.encode() for label in SERVICE.split('.')) + b'\0'
-    query = struct.pack('>6H', 0, 0, 1, 0, 0, 0) + query_name + struct.pack('>HH', 12, 0x8001)
-    # QU requests direct replies to the ephemeral source port, avoiding taking 5353.
+    query_qu = struct.pack('>6H', 0, 0, 1, 0, 0, 0) + query_name + struct.pack('>HH', 12, 0x8001)
+    query_qm = struct.pack('>6H', 0, 0, 1, 0, 0, 0) + query_name + struct.pack('>HH', 12, 0x0001)
+    # QU requests direct replies to the ephemeral source port; QM + shared 5353
+    # listener also receives multicast replies when Windows Firewall drops
+    # unicast-to-ephemeral replies on Public/Hotspot profiles.
     # Windows hostname resolution can block for seconds on a hotspot/multi-NIC
     # machine. Never stall capture/control TCP readers on the service loop.
-    resolved=await asyncio.get_running_loop().getaddrinfo(socket.gethostname(),0,
-        family=socket.AF_INET,type=socket.SOCK_DGRAM)
-    addresses = {item[4][0] for item in resolved}
-    addresses = {ip for ip in addresses if not ip.startswith('127.')}
+    loop = asyncio.get_running_loop()
+    addresses = set()
+    try:
+        resolved = await loop.getaddrinfo(socket.gethostname(), 0,
+            family=socket.AF_INET, type=socket.SOCK_DGRAM)
+        addresses.update(item[4][0] for item in resolved)
+    except OSError:
+        pass
+    if seconds > 0 and os.name == 'nt':
+        addresses.update(await asyncio.to_thread(_windows_ipv4_addresses))
+    addresses = {ip for ip in addresses if ip != '0.0.0.0' and not ip.startswith('127.')}
     transports = []
-    for address in addresses:
+    send_transports = []
+    for address in sorted(addresses):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.bind((address, 0))
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(address))
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 255)
             sock.setblocking(False)
-            transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: MdnsProtocol(queue), sock=sock)
+            transport, _ = await loop.create_datagram_endpoint(lambda: MdnsProtocol(queue), sock=sock)
             transports.append(transport)
-        except OSError: sock.close()
+            send_transports.append(transport)
+        except OSError:
+            sock.close()
+    multicast_listener = False
+    if addresses and seconds > 0:
+        msock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        try:
+            msock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, 'SO_REUSEPORT'):
+                try:
+                    msock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            msock.bind(('', 5353))
+            joined = False
+            for address in sorted(addresses):
+                try:
+                    mreq = socket.inet_aton('224.0.0.251') + socket.inet_aton(address)
+                    msock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+                    joined = True
+                except OSError:
+                    pass
+            if joined:
+                msock.setblocking(False)
+                mtransport, _ = await loop.create_datagram_endpoint(lambda: MdnsProtocol(queue), sock=msock)
+                transports.append(mtransport)
+                multicast_listener = True
+            else:
+                msock.close()
+        except OSError:
+            msock.close()
     records = []
     try:
-        for transport in transports: transport.sendto(query, ('224.0.0.251', 5353))
-        deadline = asyncio.get_running_loop().time() + seconds
-        while asyncio.get_running_loop().time() < deadline:
+        start = loop.time()
+        deadline = start + max(0.0, seconds)
+        bursts = [(0.0, query_qu)]
+        if seconds >= 0.6:
+            bursts.append((0.35, query_qm if multicast_listener else query_qu))
+        if seconds >= 1.1:
+            bursts.append((0.8, query_qu))
+        burst_idx = 0
+        while True:
+            now = loop.time()
+            while burst_idx < len(bursts) and now - start >= bursts[burst_idx][0]:
+                packet = bursts[burst_idx][1]
+                for transport in send_transports:
+                    try:
+                        transport.sendto(packet, ('224.0.0.251', 5353))
+                    except OSError:
+                        pass
+                burst_idx += 1
+            remaining = deadline - now
+            if remaining <= 0:
+                break
+            next_wait = remaining
+            if burst_idx < len(bursts):
+                next_wait = min(next_wait, max(0.01, start + bursts[burst_idx][0] - now))
             try:
-                received, sender = await asyncio.wait_for(queue.get(), deadline - asyncio.get_running_loop().time())
+                received, sender = await asyncio.wait_for(queue.get(), next_wait)
                 records.extend((name, kind, value, sender) for name, kind, value in received)
-            except TimeoutError: break
+            except TimeoutError:
+                pass
     finally:
-        for transport in transports: transport.close()
+        for transport in transports:
+            transport.close()
     instances = {value for name, kind, value, _ in records if kind == 12 and name == SERVICE}
     candidates = {}
     for name, kind, value, sender in records:

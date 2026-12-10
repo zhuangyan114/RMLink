@@ -26,10 +26,98 @@ foreach ($retiredName in @('Driver.ps1','usbip-win2-LICENSE.txt')) {
 & (Join-Path $PSScriptRoot 'Build-FlashAlgorithm.ps1') -Python $pythonExe
 if ($LASTEXITCODE -ne 0) { throw 'Flash algorithm build failed' }
 & $pythonExe -m pip freeze | Set-Content -Encoding utf8 (Join-Path $build 'build-requirements.txt')
-& $pythonExe -m PyInstaller --noconfirm --clean --onefile --console --name RMLinkConnector --add-data "$(Join-Path $root 'artifacts\build\target-pack');rmlink_algorithms" --paths (Join-Path $root 'host') --distpath (Join-Path $build 'dist') --workpath (Join-Path $build 'work') --specpath (Join-Path $build 'spec') (Join-Path $root 'host\connector_entry.py')
-if ($LASTEXITCODE -ne 0) { throw 'Connector executable build failed' }
-& $pythonExe -m PyInstaller --noconfirm --clean --onefile --console --name rmlink --paths (Join-Path $root 'host') --distpath (Join-Path $build 'dist') --workpath (Join-Path $build 'work-client') --specpath (Join-Path $build 'spec') (Join-Path $root 'host\client_entry.py')
-if ($LASTEXITCODE -ne 0) { throw 'RMLink client build failed' }
+$specDir = Join-Path $build 'spec'
+$distDir = Join-Path $build 'dist'
+$workDir = Join-Path $build 'work'
+New-Item -ItemType Directory -Force $specDir | Out-Null
+$specPath = Join-Path $specDir 'rmlink-suite.spec'
+$hostDir = (Join-Path $root 'host').Replace('\', '\\')
+$packDir = (Join-Path $root 'artifacts\build\target-pack').Replace('\', '\\')
+$connectorEntry = (Join-Path $root 'host\connector_entry.py').Replace('\', '\\')
+$clientEntry = (Join-Path $root 'host\client_entry.py').Replace('\', '\\')
+@"
+# -*- mode: python ; coding: utf-8 -*-
+a_connector = Analysis(
+    ['$connectorEntry'],
+    pathex=['$hostDir'],
+    binaries=[],
+    datas=[('$packDir', 'rmlink_algorithms')],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+)
+pyz_connector = PYZ(a_connector.pure)
+exe_connector = EXE(
+    pyz_connector,
+    a_connector.scripts,
+    [],
+    exclude_binaries=True,
+    name='RMLinkConnector',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    contents_directory='_internal',
+)
+
+a_client = Analysis(
+    ['$clientEntry'],
+    pathex=['$hostDir'],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+)
+pyz_client = PYZ(a_client.pure)
+exe_client = EXE(
+    pyz_client,
+    a_client.scripts,
+    [],
+    exclude_binaries=True,
+    name='rmlink',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=True,
+    contents_directory='_internal',
+)
+
+coll = COLLECT(
+    exe_connector,
+    a_connector.binaries,
+    a_connector.datas,
+    exe_client,
+    a_client.binaries,
+    a_client.datas,
+    strip=False,
+    upx=False,
+    name='bundle',
+)
+"@ | Set-Content -Encoding utf8 $specPath
+if (Test-Path -LiteralPath (Join-Path $distDir '_internal')) {
+    Remove-Item -LiteralPath (Join-Path $distDir '_internal') -Recurse -Force
+}
+if (Test-Path -LiteralPath (Join-Path $distDir 'bundle')) {
+    Remove-Item -LiteralPath (Join-Path $distDir 'bundle') -Recurse -Force
+}
+& $pythonExe -m PyInstaller --noconfirm --clean --distpath $distDir --workpath $workDir $specPath
+if ($LASTEXITCODE -ne 0) { throw 'Connector/client bundle build failed' }
+$bundleDir = Join-Path $distDir 'bundle'
+foreach ($item in Get-ChildItem -LiteralPath $bundleDir) {
+    $dest = Join-Path $distDir $item.Name
+    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+    Move-Item -LiteralPath $item.FullName -Destination $dest
+}
+Remove-Item -LiteralPath $bundleDir -Recurse -Force
 Copy-Item -LiteralPath (Join-Path $root 'host\distribution\Hotspot.ps1') -Destination (Join-Path $build 'dist\Hotspot.ps1')
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination (Join-Path $build 'dist\RMLink-LICENSE.txt')
 Copy-Item -LiteralPath (Join-Path $root 'host\algorithms\stm32f103c8\LICENSE') -Destination (Join-Path $build 'dist\Orbit-FlashAlgorithm-LICENSE.txt')

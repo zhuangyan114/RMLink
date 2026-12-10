@@ -7,12 +7,15 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 
 from .client import ApiClient, RMLinkError
-from .endpoint import LockUnavailable, file_lock
+from .endpoint import ENDPOINT_FILE, LockUnavailable, file_lock
 from .state import default_directory
+
+MAX_LOG_BYTES = 2 * 1024 * 1024
 
 
 class ClientError(RuntimeError):
@@ -58,25 +61,75 @@ def run_powershell_script(script, arguments=(), timeout=20):
             kernel.SetDllDirectoryW(sys._MEIPASS)
 
 
+def _rotate_log(path, max_bytes=MAX_LOG_BYTES):
+    try:
+        if path.is_file() and path.stat().st_size > max_bytes:
+            backup = path.with_name(path.name + '.1')
+            os.replace(path, backup)
+    except OSError:
+        pass
+
+
 class LocalService:
     def __init__(self, directory=None, api_port=None):
         self.directory = Path(directory) if directory else default_directory()
         self.api_port = api_port
         # Keep logs shared with ordinary terminals; packaged hosts virtualize AppData.
         self.logs = self.directory / 'logs'
+        self._client_lock = threading.Lock()
+        self._cached_client = None
+        self._cached_sig = None
+
+    def _file_signature(self):
+        def stat_of(path):
+            try:
+                st = path.stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+        return (stat_of(self.directory / 'connector.json'), stat_of(self.directory / ENDPOINT_FILE))
+
+    def _invalidate_client(self):
+        with self._client_lock:
+            old = self._cached_client
+            self._cached_client = None
+            self._cached_sig = None
+        if old is not None:
+            with contextlib.suppress(Exception):
+                old.close()
+
+    def close(self):
+        self._invalidate_client()
+
+    def __del__(self):
+        with contextlib.suppress(Exception):
+            self._invalidate_client()
 
     def client(self, timeout=30):
         if not (self.directory / 'connector.json').is_file():
             raise FileNotFoundError('后台服务尚未启动')
-        return ApiClient(self.directory, self.api_port, timeout=timeout)
+        sig = self._file_signature()
+        with self._client_lock:
+            if self._cached_client is not None and self._cached_sig == sig:
+                return self._cached_client
+            old = self._cached_client
+            fresh = ApiClient(self.directory, self.api_port, timeout=timeout)
+            self._cached_client = fresh
+            self._cached_sig = sig
+        if old is not None:
+            with contextlib.suppress(Exception):
+                old.close()
+        return fresh
 
-    def status(self):
+    def status(self, timeout=0.5):
         try:
-            client = self.client(timeout=1)
-            status = client.request('GET', '/v1/status')
-        except (FileNotFoundError, urllib.error.URLError, TimeoutError, ConnectionError):
+            client = self.client()
+            status = client.request('GET', '/v1/status', timeout=timeout)
+        except (FileNotFoundError, urllib.error.URLError, TimeoutError, ConnectionError, OSError):
+            self._invalidate_client()
             return None
         except (RMLinkError, ValueError, http.client.HTTPException) as error:
+            self._invalidate_client()
             if self.api_port is not None:
                 raise ClientError('指定端口的服务响应或凭据不匹配，请运行 rmlink doctor 检查') from error
             return None
@@ -88,7 +141,11 @@ class LocalService:
         return None
 
     def request(self, method, path, body=None):
-        return self.client().request(method, path, body)
+        try:
+            return self.client().request(method, path, body)
+        except (ConnectionError, OSError, http.client.HTTPException):
+            self._invalidate_client()
+            raise
 
     def command(self):
         args = ['--state-dir', str(self.directory)]
@@ -111,11 +168,11 @@ class LocalService:
             raise ClientError('另一个客户端正在启动服务，请稍后重试') from error
 
     def start(self):
-        current = self.status()
+        current = self.status(timeout=0.35)
         if current:
             return current
         with self.startup_lock():
-            current = self.status()
+            current = self.status(timeout=0.35)
             if current:
                 return current
             if os.name == 'nt':
@@ -124,6 +181,8 @@ class LocalService:
                                 account + ':(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F'],
                                check=True, capture_output=True, **hidden_process_options())
             self.logs.mkdir(parents=True, exist_ok=True)
+            _rotate_log(self.logs / 'service.log')
+            _rotate_log(self.logs / 'service-error.log')
             env = dict(os.environ)
             env['PYTHONPATH'] = str(Path(__file__).resolve().parents[1])
             env['PYTHONIOENCODING'] = 'utf-8'
@@ -132,12 +191,12 @@ class LocalService:
                                            env=env, cwd=self.directory, **hidden_process_options())
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                current = self.status()
+                current = self.status(timeout=0.3)
                 if current:
                     return current
                 if process.poll() is not None:
                     raise ClientError('服务启动失败，请运行 rmlink logs 查看原因')
-                time.sleep(.15)
+                time.sleep(.1)
             raise ClientError('服务启动超时，请运行 rmlink doctor 检查；未重复启动服务')
 
     def stop(self):

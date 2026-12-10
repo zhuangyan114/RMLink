@@ -168,11 +168,31 @@ class Terminal:
                     break
             rows.append(''.join(parts))
         if self.vt:
-            # Erase each row in place; avoid clearing the whole screen on each tick.
-            self.stream.write('\x1b[H' + '\r\n'.join(row + '\x1b[K' for row in rows) + '\x1b[J')
+            # Erase each row in place inside a synchronized update frame to prevent flicker.
+            self.stream.write('\x1b[?2026h\x1b[H' + '\r\n'.join(row + '\x1b[K' for row in rows) + '\x1b[J\x1b[?2026l')
         else:
             self.stream.write('\n'.join(rows) + '\n')
         self.stream.flush()
+
+    def flush_input(self):
+        if self.input is not None:
+            try:
+                self.input.flush()
+            except OSError:
+                pass
+            return
+        if not self.tty:
+            return
+        if os.name == 'nt':
+            import msvcrt
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+        else:
+            import termios
+            try:
+                termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+            except (OSError, ValueError):
+                pass
 
     def key(self, timeout=1):
         key = self._read_key(timeout)
@@ -279,8 +299,12 @@ class Terminal:
     def menu(self, title, options, selected=0, description='', notice='', notice_role='good', back_label='返回上一级'):
         options = [*options, (None, back_label)]
         selected = min(max(0, selected), len(options) - 1)
+        needs_draw = True
         while True:
-            self.draw(menu_rows(title, options, selected, self.size(), description, notice, notice_role))
+            size = self.size()
+            if needs_draw or tuple(size) != self.draw_size:
+                self.draw(menu_rows(title, options, selected, size, description, notice, notice_role))
+                needs_draw = False
             key = self.key()
             if not key:
                 continue
@@ -288,8 +312,10 @@ class Terminal:
                 return None
             if key == 'up':
                 selected = (selected - 1) % len(options)
+                needs_draw = True
             elif key == 'down':
                 selected = (selected + 1) % len(options)
+                needs_draw = True
             elif key == 'enter':
                 return options[selected][0]
             elif key and any(key == option[0] for option in options):

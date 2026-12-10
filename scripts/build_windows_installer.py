@@ -73,6 +73,11 @@ def main():
         dist = ROOT / 'artifacts/build/connector/dist'
         for file in ('rmlink.exe', 'RMLinkConnector.exe', 'Hotspot.ps1'):
             add('bin/' + file, dist / file)
+        internal_dir = dist / '_internal'
+        if internal_dir.is_dir():
+            for item in sorted(internal_dir.rglob('*')):
+                if item.is_file():
+                    add('bin/_internal/' + item.relative_to(internal_dir).as_posix(), item)
         version = subprocess.check_output([str(payload / 'bin/rmlink.exe'), '--version'], text=True).strip()
         if version != 'RMLink ' + __version__:
             raise RuntimeError('Client is stale; rebuild the connector first')

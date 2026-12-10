@@ -26,6 +26,14 @@ New-Item -ItemType Directory -Force $bin | Out-Null
 foreach ($name in @('rmlink.exe','RMLinkConnector.exe','Hotspot.ps1')) {
     Copy-Item -LiteralPath (Join-Path $source $name) -Destination $bin -Force
 }
+$sourceInternal = Join-Path $source '_internal'
+$targetInternal = Join-Path $bin '_internal'
+if (Test-Path -LiteralPath $targetInternal) {
+    Remove-Item -LiteralPath $targetInternal -Recurse -Force
+}
+if (Test-Path -LiteralPath $sourceInternal) {
+    Copy-Item -LiteralPath $sourceInternal -Destination $targetInternal -Recurse -Force
+}
 Get-ChildItem -LiteralPath $source -Filter '*.txt' | Copy-Item -Destination $bin -Force
 Copy-Item -LiteralPath (Join-Path $root 'host\distribution\Start-Service.ps1') -Destination $target -Force
 Copy-Item -LiteralPath (Join-Path $root 'host\distribution\Register-Command.ps1') -Destination $target -Force

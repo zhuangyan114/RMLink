@@ -54,6 +54,8 @@ class WindowsInput:
         self.kernel.WaitForSingleObject.restype = C.c_uint32
         self.kernel.ReadConsoleInputW.argtypes = [C.c_void_p, C.POINTER(InputRecord),
                                                 C.c_uint32, C.POINTER(C.c_uint32)]
+        self.kernel.FlushConsoleInputBuffer.argtypes = [C.c_void_p]
+        self.kernel.FlushConsoleInputBuffer.restype = C.c_int
         self.kernel.GetConsoleScreenBufferInfo.argtypes = [C.c_void_p, C.POINTER(ScreenInfo)]
         self.handle = self.kernel.GetStdHandle(-10 & 0xffffffff)
         self.output = self.kernel.GetStdHandle(-11 & 0xffffffff)
@@ -76,6 +78,11 @@ class WindowsInput:
     def restore(self):
         self.kernel.SetConsoleMode(self.handle, self.original_mode)
 
+    def flush(self):
+        self.repeats = 0
+        self.repeated_key = ''
+        self.kernel.FlushConsoleInputBuffer(self.handle)
+
     def read(self, timeout):
         if self.repeats:
             self.repeats -= 1
@@ -83,8 +90,9 @@ class WindowsInput:
         deadline = time.monotonic() + max(0, timeout)
         while True:
             remaining = max(0, deadline - time.monotonic())
+            wait_ms = 0 if remaining == 0 else max(1, min(50, int(remaining * 1000)))
             # Short waits allow Python's Ctrl+C handler to run promptly.
-            result = self.kernel.WaitForSingleObject(self.handle, min(50, int(remaining * 1000)))
+            result = self.kernel.WaitForSingleObject(self.handle, wait_ms)
             if result == 0:
                 record, count = InputRecord(), C.c_uint32()
                 if not self.kernel.ReadConsoleInputW(self.handle, C.byref(record), 1, C.byref(count)):

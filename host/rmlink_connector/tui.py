@@ -19,25 +19,46 @@ class ExitForUpdate(Exception):
     """Signal the interactive shell to exit cleanly so the detached installer can upgrade."""
 
 
+def _show_busy(terminal, title, detail='请稍候…'):
+    if getattr(terminal, 'tty', False):
+        terminal.draw([('  ' + title, 'accent'), ('', None), ('  ' + detail, 'strong'), ('  请稍候', 'muted')])
+
+
+def _flush_input(terminal):
+    flush = getattr(terminal, 'flush_input', None)
+    if callable(flush):
+        flush()
+
+
 def view(terminal, title, result, confirm=False, confirm_label='确认安装并重启 RMLink'):
     rows = human(result).splitlines()
     offset = 0
+    needs_draw = True
     while True:
-        height = max(1, terminal.size().lines - (7 if confirm else 5))
-        footer = ([('', None), Control(f'  Enter {confirm_label}', 'selected', 'enter'),
-                   [Control('  q / Esc 取消', 'muted', '\x1b'), ('    ↑↓ / 滚轮 滚动查看', 'muted')]] if confirm else
-                  [('', None), [('  ↑↓ / 滚轮 滚动    ', 'muted'), Control('q / Enter 返回', 'muted', 'enter')]])
-        terminal.draw([(f'  {title}', 'accent'), ('', None)] + [('  ' + r, None) for r in rows[offset:offset + height]] +
-                      footer)
+        size = terminal.size()
+        height = max(1, size.lines - (7 if confirm else 5))
+        if needs_draw or tuple(size) != getattr(terminal, 'draw_size', None):
+            footer = ([('', None), Control(f'  Enter {confirm_label}', 'selected', 'enter'),
+                       [Control('  q / Esc 取消', 'muted', '\x1b'), ('    ↑↓ / 滚轮 滚动查看', 'muted')]] if confirm else
+                      [('', None), [('  ↑↓ / 滚轮 滚动    ', 'muted'), Control('q / Enter 返回', 'muted', 'enter')]])
+            terminal.draw([(f'  {title}', 'accent'), ('', None)] + [('  ' + r, None) for r in rows[offset:offset + height]] +
+                          footer)
+            needs_draw = False
         key = terminal.key()
         if not key:
             continue
         if key in ('q', 'enter', '\x1b'):
             return key == 'enter' if confirm else None
         if key == 'down':
-            offset = min(max(0, len(rows) - height), offset + 1)
+            new_offset = min(max(0, len(rows) - height), offset + 1)
+            if new_offset != offset:
+                offset = new_offset
+                needs_draw = True
         if key == 'up':
-            offset = max(0, offset - 1)
+            new_offset = max(0, offset - 1)
+            if new_offset != offset:
+                offset = new_offset
+                needs_draw = True
 
 
 def ask(terminal, label, secret=False, hint=None):
@@ -58,15 +79,22 @@ def upgrade_firmware(controller, terminal, file=None, latest=False, repository=N
     image = inspect_image(file) if file else None
     device = device or controller.select()
     path = f'/v1/devices/{device["device_id"]}/firmware'
+    if interactive:
+        _show_busy(terminal, '固件升级', '正在查询设备固件状态…')
     status = controller.call('GET', path)
     if not status.get('supported'):
         raise ClientError(status.get('message') or '设备离线或尚未安装 OTA 引导程序，请先通过 USB 迁移', 3)
     if latest:
         repository = repository or controller.call('GET', '/v1/preferences').get('firmware_repository') or DEFAULT_REPOSITORY
+        if interactive:
+            _show_busy(terminal, '固件升级', f'正在从 GitHub ({repository}) 查询最新固件…')
         release = latest_release(repository, include_prereleases=prerelease)
         if tuple(map(int, release['version'].split('.'))) < tuple(map(int, status['version'].split('.'))):
             return dict(state='up_to_date', version=status['version'], message='设备版本高于 GitHub 最新正式版本')
+        if interactive:
+            _show_busy(terminal, '固件升级', f'正在下载固件 v{release["version"]}…')
         image = download_release(release, status['profile'], controller.runtime.directory / 'firmware')
+        _flush_input(terminal)
         image['发布类型'] = ('测试版（Pre-release）' if release['prerelease'] else
                             '测试通道（发布类型未确认）' if release['prerelease'] is None else '正式版')
     compatible_profiles = (status['profile'], status.get('migration_profile', status['profile']))
@@ -169,12 +197,16 @@ def pick_device(controller, terminal, title='选择设备', scan_first=False, de
     notice = ''
     notice_role = 'good'
     if scan_first:
+        _show_busy(terminal, title, '正在扫描设备…')
         devices = controller.scan()['devices']
+        _flush_input(terminal)
     else:
         status = controller.runtime.status()
         devices = status.get('devices', []) if status else []
         if not devices:
+            _show_busy(terminal, title, '正在扫描设备…')
             devices = controller.scan()['devices']
+            _flush_input(terminal)
     while True:
         default_id = controller.default_device()
         if not devices:
@@ -187,7 +219,9 @@ def pick_device(controller, terminal, title='选择设备', scan_first=False, de
             )
             if choice is None:
                 return None
+            _show_busy(terminal, title, '正在重新扫描设备…')
             devices = controller.scan()['devices']
+            _flush_input(terminal)
             notice = f'已刷新，发现 {len(devices)} 台设备' if devices else '仍未发现设备，请检查 USB 线缆或热点'
             notice_role = 'good' if devices else 'warning'
             continue
@@ -203,7 +237,9 @@ def pick_device(controller, terminal, title='选择设备', scan_first=False, de
         if choice is None:
             return None
         if choice == refresh_key:
+            _show_busy(terminal, title, '正在刷新设备列表…')
             devices = controller.scan()['devices']
+            _flush_input(terminal)
             notice = f'设备列表已刷新（共 {len(devices)} 台）'
             notice_role = 'good'
             continue
@@ -337,7 +373,9 @@ def ui_devices(controller, terminal):
     notice = ''
     notice_role = 'good'
     selected = 0
+    _show_busy(terminal, '设备管理', '正在扫描 USB 与局域网设备…')
     devices = controller.scan()['devices']
+    _flush_input(terminal)
     while True:
         default_id = controller.default_device()
         if not devices:
@@ -350,7 +388,9 @@ def ui_devices(controller, terminal):
             )
             if choice is None:
                 return
+            _show_busy(terminal, '设备管理', '正在重新扫描设备…')
             devices = controller.scan()['devices']
+            _flush_input(terminal)
             notice = f'已刷新，发现 {len(devices)} 台设备' if devices else '仍未发现设备'
             notice_role = 'good' if devices else 'warning'
             continue
@@ -368,7 +408,9 @@ def ui_devices(controller, terminal):
             return
         selected = next((i for i, opt in enumerate(options) if opt[0] == choice), 0)
         if choice == refresh_key:
+            _show_busy(terminal, '设备管理', '正在刷新设备列表…')
             devices = controller.scan()['devices']
+            _flush_input(terminal)
             notice = f'设备列表已刷新（共 {len(devices)} 台）'
             notice_role = 'good'
             continue
@@ -378,10 +420,13 @@ def ui_devices(controller, terminal):
             target_id = choice.split(':', 1)[1]
             device = next((d for d in devices if d['device_id'] == target_id), None)
         if device is None:
+            _show_busy(terminal, '设备管理', '正在刷新设备列表…')
             devices = controller.scan()['devices']
+            _flush_input(terminal)
             continue
         feedback = ui_device_detail(controller, terminal, device['device_id'])
-        devices = controller.scan()['devices']
+        status = controller.runtime.status()
+        devices = status.get('devices', []) if status else controller.scan()['devices']
         notice = feedback
         notice_role = 'good'
 
@@ -423,7 +468,9 @@ def ui_connection(controller, terminal):
         try:
             if choice == '1':
                 action = 'disconnect' if device.get('connected') else 'connect'
+                _show_busy(terminal, '连接与通道', '正在断开连接…' if action == 'disconnect' else '正在连接设备…')
                 result = controller.device_action(action, device)
+                _flush_input(terminal)
                 if action == 'disconnect':
                     notice, notice_role = '已断开连接并暂停自动重连', 'good'
                 elif result.get('connected'):
@@ -432,7 +479,9 @@ def ui_connection(controller, terminal):
                     notice, notice_role = f'连接未建立：{result.get("error") or "请检查设备是否在线"}', 'warning'
             elif choice == '2':
                 action = 'connect' if device.get('connected') else 'disconnect'
+                _show_busy(terminal, '连接与通道', '正在暂停自动重连…' if action == 'disconnect' else '正在重新连接设备…')
                 result = controller.device_action(action, device)
+                _flush_input(terminal)
                 if action == 'disconnect':
                     notice, notice_role = '已暂停自动重连', 'good'
                 elif result.get('connected'):
@@ -441,7 +490,9 @@ def ui_connection(controller, terminal):
                     notice, notice_role = f'重连未建立：{result.get("error") or "请检查设备是否在线"}', 'warning'
             elif choice in ('3', '4', '5'):
                 mode = {'3': 'auto', '4': 'usb', '5': 'wifi'}[choice]
+                _show_busy(terminal, '连接与通道', f'正在切换通道为 {preference_text(mode)}…')
                 result = controller.device_action('connect', device, mode)
+                _flush_input(terminal)
                 if result.get('connected'):
                     active_now = preference_text(result.get('active_transport') or result.get('transport'))
                     notice, notice_role = f'已切换为 {preference_text(mode)}（当前通道：{active_now}）', 'good'
@@ -474,15 +525,21 @@ def ui_wifi(controller, terminal):
         notice = ''
         notice_role = 'good'
         if choice == '5':
-            view(terminal, '电脑热点', controller.hotspot())
+            _show_busy(terminal, '电脑热点', '正在检查 Windows 2.4 GHz 热点状态…')
+            hotspot_info = controller.hotspot()
+            _flush_input(terminal)
+            view(terminal, '电脑热点', hotspot_info)
             continue
-        device = ensure_device(controller, terminal, title='Wi-Fi 与热点 · 选择设备', scan_first=True)
+        device = ensure_device(controller, terminal, title='Wi-Fi 与热点 · 选择设备', scan_first=False)
         if device is None:
             continue
         path = f'/v1/devices/{device["device_id"]}/wifi'
         try:
             if choice == '1':
-                view(terminal, '网络状态', controller.call('GET', path))
+                _show_busy(terminal, 'Wi-Fi 与热点', '正在查询设备网络状态…')
+                wifi_info = controller.call('GET', path)
+                _flush_input(terminal)
+                view(terminal, '网络状态', wifi_info)
             elif choice == '2':
                 ssid = ask(terminal, '  2.4 GHz 网络名称（留空回车取消） › ')
                 if ssid is None or not ssid.strip():
@@ -492,11 +549,15 @@ def ui_wifi(controller, terminal):
                 if password is None:
                     notice, notice_role = '已取消 Wi-Fi 配网', 'muted'
                     continue
+                _show_busy(terminal, 'Wi-Fi 与热点', '正在通过 USB 下发 Wi-Fi 配置…')
                 result = controller.call('POST', path, dict(ssid=ssid, password=password))
+                _flush_input(terminal)
                 view(terminal, 'Wi-Fi 配置', result)
             elif choice in ('3', '4'):
                 enabled = choice == '3'
+                _show_busy(terminal, 'Wi-Fi 与热点', '正在开启板端 Wi-Fi…' if enabled else '正在关闭板端 Wi-Fi…')
                 controller.call('POST', path, dict(enabled=enabled))
+                _flush_input(terminal)
                 notice = '板端 Wi-Fi 已开启' if enabled else '板端 Wi-Fi 已关闭（USB 保持可用）'
                 notice_role = 'good'
         except (ClientError, RMLinkError, OSError, ValueError) as error:
@@ -725,7 +786,10 @@ def ui_service_and_diagnostics(controller, terminal):
         notice_role = 'good'
         try:
             if choice == '1':
-                view(terminal, '故障诊断', controller.diagnose())
+                _show_busy(terminal, '故障诊断', '正在收集服务与设备诊断信息…')
+                report = controller.diagnose()
+                _flush_input(terminal)
+                view(terminal, '故障诊断', report)
             elif choice == '2':
                 view(terminal, '近期日志', read_logs(controller.runtime, 60))
             elif choice == '3':
@@ -735,7 +799,9 @@ def ui_service_and_diagnostics(controller, terminal):
                     notice, notice_role = '已取消导出', 'muted'
                     continue
                 path = raw_path.strip().strip('"')
+                _show_busy(terminal, '服务与诊断', '正在导出诊断报告…')
                 export_report(controller.diagnose(), path)
+                _flush_input(terminal)
                 notice = f'诊断报告已导出：{Path(path).resolve()}'
             elif choice == '4':
                 status = controller.runtime.status()
@@ -744,8 +810,10 @@ def ui_service_and_diagnostics(controller, terminal):
                 if view(terminal, '重启后台服务 · 确认',
                         dict(message='重启将短暂中断所有设备的后台连接；活动调试期间会被拒绝。'),
                         confirm=True, confirm_label='确认重启后台服务'):
+                    _show_busy(terminal, '服务与诊断', '正在重启后台连接服务…')
                     controller.runtime.stop()
                     status = controller.runtime.start()
+                    _flush_input(terminal)
                     notice = f'后台服务已重启（v{status.get("version", "--")}）'
                 else:
                     notice, notice_role = '已取消重启', 'muted'
@@ -813,32 +881,43 @@ def shell(controller, terminal):
     signal = SignalReader(controller)
     rows_per_col = (len(MENU) + 1) // 2
     exit_message = None
+    status = device = metrics = default_id = None
+    message = ''
+    need_refresh = True
+    next_refresh = 0.0
     with terminal.screen():
         while True:
-            status = controller.runtime.status()
-            device = metrics = None
-            message = ''
-            default_id = None
-            try:
-                if status:
-                    default_id = controller.default_device() if hasattr(controller, 'default_device') else None
-                    if hasattr(controller, 'try_select'):
-                        device, _, _ = controller.try_select(status)
-                    else:
-                        device = controller.select(status)
-                    if device is not None:
-                        metrics = controller.metrics(device)
-            except (ClientError, RMLinkError, urllib.error.URLError) as error:
-                message = str(error)
-            rssi = signal.sample(device)
-            if metrics is not None:
-                metrics['rssi_dbm'] = rssi
+            now = time.monotonic()
+            if need_refresh or now >= next_refresh:
+                status = controller.runtime.status()
+                device = metrics = None
+                message = ''
+                default_id = None
+                try:
+                    if status:
+                        default_id = controller.default_device() if hasattr(controller, 'default_device') else None
+                        if hasattr(controller, 'try_select'):
+                            device, _, _ = controller.try_select(status)
+                        else:
+                            device = controller.select(status)
+                        if device is not None:
+                            metrics = controller.metrics(device)
+                except (ClientError, RMLinkError, urllib.error.URLError) as error:
+                    message = str(error)
+                rssi = signal.sample(device)
+                if metrics is not None:
+                    metrics['rssi_dbm'] = rssi
+                need_refresh = False
+                next_refresh = time.monotonic() + 1.0
             terminal.draw(dashboard(status, device, metrics, (metrics or {}).get('rates'), selected,
                                     terminal.size().columns, message, height=terminal.size().lines,
                                     default_device=default_id))
             key = terminal.key()
             while not terminal.vt and not key:
                 key = terminal.key()
+            if not key:
+                need_refresh = True
+                continue
             if key in ('q', '\x1b'):
                 return 0
             if key in ('up', 'down'):
@@ -863,6 +942,8 @@ def shell(controller, terminal):
                 except (ClientError, RMLinkError, OSError, ValueError) as error:
                     view(terminal, '操作未完成', dict(message=str(error)))
                     message = ''
+                _flush_input(terminal)
+                need_refresh = True
     if exit_message:
         print('RMLink：' + exit_message)
     return 0

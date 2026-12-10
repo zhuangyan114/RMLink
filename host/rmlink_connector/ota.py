@@ -87,7 +87,7 @@ class FirmwareUpdates:
 
     async def route(self, key, body):
         c = self.connector
-        async with c.refresh_lock:
+        async with c.device_lock(key):
             action = body.get('action')
             if action == 'begin':
                 if key in self.uploads:

@@ -30,6 +30,7 @@ class SignalReader:
     def sample(self, device):
         key = (device['device_id'] if device and device.get('connected')
                and device.get('transport', 'wifi') == 'wifi' else None)
+        busy = bool(device and device.get('owner'))
         now = time.monotonic()
         with self.lock:
             if key != self.device_id:
@@ -37,7 +38,7 @@ class SignalReader:
                 self.generation += 1
                 self.value = None
                 self.observed = 0
-            if key and not self.pending and now - self.started >= 1:
+            if key and not busy and not self.pending and now - self.started >= 2:
                 self.pending = True
                 self.started = now
                 threading.Thread(target=self._read, args=(key, self.generation), daemon=True).start()

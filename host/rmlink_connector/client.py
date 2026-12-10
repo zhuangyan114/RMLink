@@ -1,5 +1,8 @@
 """Synchronous local client, also usable by the existing SWD verification helpers."""
+import http.client
 import json
+import select
+import socket
 import urllib.request
 import urllib.error
 import time
@@ -36,18 +39,88 @@ class ApiClient:
         self.port, self.session = read_api_port(state.directory) if port is None else port, None
         self.timeout = timeout
         self._stop=threading.Event(); self._heartbeat=None
+        self._conn_lock = threading.Lock()
+        self._conn = None
 
-    def request(self, method, path, body=None):
+    def _close_connection(self):
+        conn = getattr(self, '_conn', None)
+        self._conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _acquire_connection(self, timeout):
+        conn = self._conn
+        if conn is not None:
+            sock = conn.sock
+            stale = sock is None
+            if not stale:
+                try:
+                    # If a keep-alive socket is readable before we send, the server already closed it.
+                    if select.select([sock], [], [], 0)[0]:
+                        stale = True
+                except OSError:
+                    stale = True
+            if stale:
+                self._close_connection()
+                conn = None
+            else:
+                conn.timeout = timeout
+                try:
+                    sock.settimeout(timeout)
+                except OSError:
+                    self._close_connection()
+                    conn = None
+        if conn is None:
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
+            conn.connect()
+            if conn.sock is not None:
+                try:
+                    conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+            self._conn = conn
+            return conn, False
+        return conn, True
+
+    def request(self, method, path, body=None, timeout=None):
         data = json.dumps(body).encode() if body is not None else None
-        req = urllib.request.Request(f'http://127.0.0.1:{self.port}{path}', data=data, method=method,
-                 headers={'Authorization': 'Bearer ' + self.token, 'Content-Type': 'application/json'})
-        # Bypass HTTP proxy environment variables for this local-only endpoint.
-        try:
-            with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=660 if path.endswith('/flash') else self.timeout) as reply:
-                return json.load(reply)
-        except urllib.error.HTTPError as error:
-            result=json.load(error)
-            raise RMLinkError(error.code,result) from error
+        req_timeout = 660 if path.endswith('/flash') else (self.timeout if timeout is None else timeout)
+        headers = {
+            'Authorization': 'Bearer ' + self.token,
+            'Content-Type': 'application/json',
+            'Connection': 'keep-alive',
+        }
+        lock = getattr(self, '_conn_lock', None)
+        if lock is None:
+            self._conn_lock = lock = threading.Lock()
+            self._conn = None
+        with lock:
+            for attempt in range(2):
+                conn, reused = self._acquire_connection(req_timeout)
+                try:
+                    conn.request(method, path, body=data, headers=headers)
+                    reply = conn.getresponse()
+                    raw = reply.read()
+                    status = reply.status
+                    if (reply.getheader('Connection') or '').lower() == 'close':
+                        self._close_connection()
+                    break
+                except (http.client.RemoteDisconnected, http.client.BadStatusLine,
+                        ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+                    self._close_connection()
+                    if reused and attempt == 0 and method == 'GET':
+                        continue
+                    raise
+                except BaseException:
+                    self._close_connection()
+                    raise
+        result = json.loads(raw)
+        if status >= 400:
+            raise RMLinkError(status, result)
+        return result
 
     def open(self, device_id):
         if self.session:raise RuntimeError('RMLink session already open')
@@ -118,11 +191,19 @@ class ApiClient:
         self._stop.set()
         if hasattr(self,'_stream_cursor'):del self._stream_cursor
         if self._heartbeat: self._heartbeat.join(timeout=1)
-        if self.session:
-            session=self.session;self.session=None
-            self.request('DELETE',f'/v1/sessions/{session}')
+        try:
+            if self.session:
+                session=self.session;self.session=None
+                self.request('DELETE',f'/v1/sessions/{session}')
+        finally:
+            lock = getattr(self, '_conn_lock', None)
+            if lock is not None:
+                with lock:
+                    self._close_connection()
     def __enter__(self): return self
     def __exit__(self, exc_type, exc_value, traceback):
         try:self.close()
         except Exception:
             if exc_type is None:raise
+    def __del__(self):
+        self._close_connection()

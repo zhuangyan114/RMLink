@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import secrets
+import time
+import uuid
 
 
 def default_directory():
@@ -30,8 +32,23 @@ class State:
             raise ValueError('Unsupported local connector state')
 
     def save(self):
-        temp = self.path.with_suffix('.tmp')
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, 'w', encoding='utf-8') as out:
-            json.dump(self.data, out, indent=2); out.write('\n')
-        os.replace(temp, self.path)
+        temp = self.path.with_name(f'{self.path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp')
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                json.dump(self.data, out, indent=2); out.write('\n')
+            attempts = 10 if os.name == 'nt' else 1
+            for attempt in range(attempts):
+                try:
+                    os.replace(temp, self.path)
+                    return
+                except PermissionError:
+                    if attempt == attempts - 1:
+                        raise
+                    time.sleep(0.015 * (attempt + 1))
+        except BaseException:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise

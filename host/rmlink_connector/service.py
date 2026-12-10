@@ -5,6 +5,8 @@ import errno
 import hmac
 import json
 import logging
+import os
+import socket
 import time
 import uuid
 import struct
@@ -42,6 +44,11 @@ class Connector:
         self.scan_error = None
         self.connection_errors = {}
         self.refresh_lock = asyncio.Lock()
+        self._discover_lock = asyncio.Lock()
+        self._device_locks = {}
+        self._reconnect_backoff = {}
+        self._last_usb_paths = None
+        self._usb_upgrade_failed_paths = {}
         self.clock_sync=ClockSync()
         self.switching=set()
         self.usb_serials={}
@@ -49,8 +56,28 @@ class Connector:
         self.management=Management(self)
         self.link_losses={}
 
+    def device_lock(self, key):
+        lock = self._device_locks.get(key)
+        if lock is None:
+            lock = self._device_locks[key] = asyncio.Lock()
+        return lock
+
+    def reset_backoff(self, key=None):
+        if key is None:
+            self._reconnect_backoff.clear()
+            self._usb_upgrade_failed_paths.clear()
+        else:
+            self._reconnect_backoff.pop(key, None)
+            self._usb_upgrade_failed_paths.pop(key, None)
+
     def _usb_interfaces_present(self):
         return UsbClient.has_interfaces()
+
+    def _usb_interface_paths(self):
+        finder = getattr(UsbClient, 'interface_paths', None)
+        if finder is not None:
+            return tuple(finder())
+        return ('present',) if self._usb_interfaces_present() else ()
 
     async def _open_broker(self, key, saved, kind):
         device = self.devices[key]
@@ -115,88 +142,174 @@ class Connector:
                     return
             await asyncio.sleep(0.25)
 
-    async def refresh(self):
-        async with self.refresh_lock: await self._refresh()
+    async def _discover_only(self):
+        async with self._discover_lock:
+            # Do not open a second physical TCP session for a connected probe.
+            existing = {(d.address, d.port): d for key, d in self.devices.items()
+                        if key in self.brokers and not self.brokers[key].failed
+                        and d.address not in ('', '0.0.0.0')}
+            try:
+                found = await discover(existing=existing)
+                self.scan_error = None
+            except Exception as exc:
+                self.scan_error = f'{type(exc).__name__}: {exc}'
+                return {}
+            self.devices.update(found)
+            state_dirty = False
+            for key, device in found.items():
+                self.reset_backoff(key)
+                saved = self.state.data['paired'].get(key)
+                if saved and device.address and device.address != '0.0.0.0' and saved.get('address') != device.address:
+                    saved['address'] = device.address
+                    state_dirty = True
+            if state_dirty:
+                self.state.save()
+            return found
 
-    async def _refresh(self):
-        await self.management.firmware.expire()
-        # Do not open a second physical TCP session for a connected probe.
-        existing = {(d.address, d.port): d for key, d in self.devices.items()
-                    if key in self.brokers and not self.brokers[key].failed}
-        found = await discover(existing=existing)
-        self.devices.update(found)
-        state_dirty = False
-        for key, device in found.items():
-            saved = self.state.data['paired'].get(key)
-            if saved and device.address and device.address != '0.0.0.0' and saved.get('address') != device.address:
-                saved['address'] = device.address
-                state_dirty = True
-        if state_dirty:
-            self.state.save()
-        for key, saved in list(self.state.data['paired'].items()):
-            if key in self.management.firmware.uploads: continue
-            if key not in self.devices:
-                self.devices[key] = Device(**{k: saved[k] for k in Device.__dataclass_fields__})
-            if not saved.get('auto_connect', True): continue
-            preferred = saved.get('transport', 'wifi')
-            if preferred not in ('auto', 'usb', 'wifi'):
-                preferred = 'auto'
-            broker = self.brokers.get(key)
-            if broker and not broker.failed:
+    async def _refresh_device(self, key, respect_backoff=False):
+        async with self.device_lock(key):
+            await self._refresh_device_locked(key, respect_backoff=respect_backoff)
+
+    async def _refresh_device_locked(self, key, respect_backoff=False):
+        if key in self.management.firmware.uploads:
+            return
+        saved = self.state.data['paired'].get(key)
+        if saved is None:
+            return
+        if key not in self.devices:
+            self.devices[key] = Device(**{k: saved[k] for k in Device.__dataclass_fields__})
+        if not saved.get('auto_connect', True):
+            return
+        preferred = saved.get('transport', 'wifi')
+        if preferred not in ('auto', 'usb', 'wifi'):
+            preferred = 'auto'
+        broker = self.brokers.get(key)
+        if broker and not broker.failed:
+            idle = (not broker.owner and not broker.maintenance
+                    and key not in self.switching
+                    and not any(s['device_id'] == key for s in self.sessions.values()))
+            if idle or key not in self.board_links:
+                is_usb = getattr(broker.transport, 'native_usb', False)
+                need_ip = is_usb and self.devices[key].address in ('', '0.0.0.0')
+                cmds = [b'\x80\x09', b'\x80\x12'] + ([b'\x80\x04'] if need_ip else [])
                 try:
-                    replies = await broker.submit('connection-health', [b'\x80\x09', b'\x80\x12'], 'background')
+                    replies = await broker.submit('connection-health', cmds, 'background')
                     link = decode_link_status(replies[1])
                     if link is not None:
                         self.board_links[key] = link
+                    if need_ip and len(replies) >= 3:
+                        net = replies[2]
+                        if len(net) == 10 and net[:3] == b'\x80\x04\x00' and net[4]:
+                            ip = '.'.join(str(b) for b in net[6:10])
+                            if ip != '0.0.0.0':
+                                self.devices[key].address = ip
+                                if saved.get('address') != ip:
+                                    saved['address'] = ip
+                                    self.state.save()
                 except (OSError, TimeoutError, ConnectionError, RuntimeError):
                     pass
-                if (preferred == 'auto' and not broker.failed
-                        and not getattr(broker.transport, 'native_usb', False)
-                        and not broker.owner and not broker.maintenance
-                        and key not in self.switching
-                        and not any(s['device_id'] == key for s in self.sessions.values())):
-                    link = self.board_links.get(key)
-                    usb_maybe_present = link['usb_mounted'] if link is not None else self._usb_interfaces_present()
-                    if usb_maybe_present:
-                        try:
-                            usb_broker, usb_link = await self._open_broker(key, saved, 'usb')
-                            self.brokers[key] = usb_broker
-                            if usb_link is not None:
-                                self.board_links[key] = usb_link
-                            self.connection_errors.pop(key, None)
-                            await broker.close()
-                            broker = usb_broker
-                        except (OSError, TimeoutError, ValueError, ConnectionError, RuntimeError):
-                            pass
-            if broker and broker.failed:
-                self.link_losses[key] = self.link_losses.get(key, 0) + 1
-                for sid, session in list(self.sessions.items()):
-                    if session['device_id'] == key: await self.close_session(sid)
-                await broker.close(); self.brokers.pop(key, None)
-                self.board_links.pop(key, None)
-                # A lost active session is terminal. Reconnection never replays writes.
-                broker = None
-            if broker is None:
-                candidates = ['usb', 'wifi'] if preferred == 'auto' else [preferred]
-                errors = []
-                for kind in candidates:
-                    try:
-                        fresh, link = await self._open_broker(key, saved, kind)
-                        self.brokers[key] = fresh
-                        if link is not None:
-                            self.board_links[key] = link
-                        self.connection_errors.pop(key, None)
-                        break
-                    except (OSError, TimeoutError, ValueError, ConnectionError, RuntimeError) as exc:
-                        # A missing/busy WinUSB interface must not stop later paired probes.
-                        errors.append(f'{kind}: {type(exc).__name__}: {exc}')
+            if (preferred == 'auto' and not broker.failed
+                    and not getattr(broker.transport, 'native_usb', False)
+                    and not broker.owner and not broker.maintenance
+                    and key not in self.switching
+                    and not any(s['device_id'] == key for s in self.sessions.values())):
+                link = self.board_links.get(key)
+                usb_paths = None
+                if link is not None:
+                    usb_maybe_present = link['usb_mounted']
                 else:
-                    self.connection_errors[key] = '; '.join(errors)
+                    usb_maybe_present = self._usb_interfaces_present()
+                    if usb_maybe_present:
+                        usb_paths = self._usb_interface_paths()
+                        if self._usb_upgrade_failed_paths.get(key) == usb_paths:
+                            usb_maybe_present = False
+                if usb_maybe_present:
+                    try:
+                        usb_broker, usb_link = await self._open_broker(key, saved, 'usb')
+                        self.brokers[key] = usb_broker
+                        if usb_link is not None:
+                            self.board_links[key] = usb_link
+                        self.connection_errors.pop(key, None)
+                        self._usb_upgrade_failed_paths.pop(key, None)
+                        await broker.close()
+                        broker = usb_broker
+                    except (OSError, TimeoutError, ValueError, ConnectionError, RuntimeError):
+                        if usb_paths is not None:
+                            self._usb_upgrade_failed_paths[key] = usb_paths
+        if broker and broker.failed:
+            self.link_losses[key] = self.link_losses.get(key, 0) + 1
+            for sid, session in list(self.sessions.items()):
+                if session['device_id'] == key:
+                    await self.close_session(sid)
+            await broker.close()
+            self.brokers.pop(key, None)
+            self.board_links.pop(key, None)
+            # A lost active session is terminal. Reconnection never replays writes.
+            broker = None
+        if broker is None:
+            if respect_backoff:
+                state = self._reconnect_backoff.get(key)
+                if state is not None and time.monotonic() < state[1]:
+                    return
+            candidates = ['usb', 'wifi'] if preferred == 'auto' else [preferred]
+            errors = []
+            for kind in candidates:
+                try:
+                    fresh, link = await self._open_broker(key, saved, kind)
+                    self.brokers[key] = fresh
+                    if link is not None:
+                        self.board_links[key] = link
+                    self.connection_errors.pop(key, None)
+                    self.reset_backoff(key)
+                    break
+                except (OSError, TimeoutError, ValueError, ConnectionError, RuntimeError) as exc:
+                    # A missing/busy WinUSB interface must not stop later paired probes.
+                    errors.append(f'{kind}: {type(exc).__name__}: {exc}')
+            else:
+                self.connection_errors[key] = '; '.join(errors)
+                failures = (self._reconnect_backoff.get(key, (0, 0.0))[0]) + 1
+                delay = min(30.0, 5.0 * (2 ** min(failures - 1, 3)))
+                self._reconnect_backoff[key] = (failures, time.monotonic() + delay)
+
+    async def refresh(self, device_id=None, run_discover=True, respect_backoff=False):
+        await self._refresh(device_id=device_id, run_discover=run_discover, respect_backoff=respect_backoff)
+
+    async def _refresh(self, device_id=None, run_discover=True, respect_backoff=False):
+        await self.management.firmware.expire()
+        if run_discover:
+            await self._discover_only()
+        if device_id is not None:
+            keys = [device_id] if device_id in self.state.data['paired'] else []
+        else:
+            keys = list(self.state.data['paired'].keys())
+        if keys:
+            await asyncio.gather(*(self._refresh_device(key, respect_backoff=respect_backoff) for key in keys))
+
+    async def _check_usb_hotplug(self):
+        if os.name != 'nt' or self.sessions or self.switching:
+            return
+        try:
+            paths = await asyncio.to_thread(self._usb_interface_paths)
+        except OSError:
+            return
+        if paths == self._last_usb_paths:
+            return
+        self._last_usb_paths = paths
+        self.reset_backoff()
+        if not paths:
+            return
+        active_usb = sum(1 for b in self.brokers.values() if not b.failed and getattr(b.transport, 'native_usb', False))
+        if len(paths) > active_usb:
+            with contextlib.suppress(Exception):
+                await self.management.scan_usb()
 
     async def upkeep(self):
         while not self.stopping.is_set():
-            try: await self.refresh(); self.scan_error = None
-            except Exception as exc: self.scan_error = f'{type(exc).__name__}: {exc}'
+            await self._check_usb_hotplug()
+            try:
+                await self.refresh(respect_backoff=True)
+            except Exception as exc:
+                self.scan_error = f'{type(exc).__name__}: {exc}'
             for sid, session in list(self.sessions.items()):
                 if time.monotonic() - session['seen'] > 30:
                     await self.close_session(sid)
@@ -298,7 +411,8 @@ class Connector:
                 raise ManagementError('connect 参数必须为布尔值')
             if mode not in ('auto','usb','wifi') or key not in self.state.data['paired']:
                 raise ManagementError('请选择已配对设备，且传输模式需为 auto、usb 或 wifi')
-            async with self.refresh_lock:
+            need_discover = False
+            async with self.device_lock(key):
                 if key in self.management.firmware.uploads: raise FirmwareError('设备正在升级固件，请先完成或取消升级')
                 self.management.idle(key)
                 self.switching.add(key)
@@ -318,9 +432,25 @@ class Connector:
                     saved['transport']=mode
                     saved['auto_connect']=connect
                     self.state.save()
-                    if connect:await self._refresh()
-                    else:self.connection_errors.pop(key,None)
+                    self.reset_backoff(key)
+                    if connect:
+                        await self._refresh_device_locked(key, respect_backoff=False)
+                        current_after = self.brokers.get(key)
+                        if not (current_after and not current_after.failed) and mode in ('auto', 'wifi'):
+                            need_discover = True
+                    else:
+                        self.connection_errors.pop(key,None)
                 finally:self.switching.discard(key)
+            if need_discover:
+                await self._discover_only()
+                async with self.device_lock(key):
+                    if key in self.state.data['paired'] and self.state.data['paired'][key].get('auto_connect', True):
+                        self.switching.add(key)
+                        try:
+                            self.reset_backoff(key)
+                            await self._refresh_device_locked(key, respect_backoff=False)
+                        finally:
+                            self.switching.discard(key)
             current=self.brokers.get(key)
             connected=bool(current and not current.failed)
             active=('usb' if getattr(current.transport,'native_usb',False) else 'wifi') if connected else None
@@ -342,7 +472,7 @@ class Connector:
             if key in self.usb_serials:
                 saved['usb_serial']=self.usb_serials[key]
             saved.setdefault('transport','auto')
-            self.state.save(); await self.refresh()
+            self.state.save(); self.reset_backoff(key); await self.refresh(device_id=key, run_discover=False)
             return {'paired': key}
         if method == 'POST' and path == '/v1/sessions':
             if len(self.sessions)>=64:raise asyncio.QueueFull()
@@ -429,87 +559,133 @@ class Connector:
         raise ValueError('Unsupported local API route')
 
     async def handle_http(self, reader, writer):
-        code, response = 500, {'error': 'request_failed'}
-        streaming=False
+        sock = writer.get_extra_info('socket')
+        if sock is not None:
+            with contextlib.suppress(OSError, AttributeError):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        requests_served = 0
         try:
-            header = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 3)
-            if len(header) > 16384: raise ValueError('HTTP header limit')
-            lines = header.decode('ascii').split('\r\n')
-            method, path, version = lines[0].split(' ')
-            headers = {}
-            for line in lines[1:]:
-                if not line: continue
-                name, value = line.split(':', 1)
-                name = name.strip().lower()
-                if name in headers: raise ValueError('Duplicate HTTP header')
-                headers[name] = value.strip()
-            if 'origin' in headers or 'transfer-encoding' in headers:
-                code, response = 403, {'error': 'browser_or_chunked_request_denied'}
-            elif not hmac.compare_digest(headers.get('authorization', ''), 'Bearer ' + self.state.data['token']):
-                code, response = 401, {'error': 'authentication_required'}
-            else:
-                length = int(headers.get('content-length', 0))
-                if not 0 <= length <= MAX_PACKET_SIZE * PACKET_COUNT * 2 + 1024: raise ValueError('HTTP body limit')
-                data = await asyncio.wait_for(reader.readexactly(length), 3)
-                body = json.loads(data) if data else {}
-                if not isinstance(body, dict): raise ValueError('Expected JSON object')
-                route_path,_,query=path.partition('?')
-                if method=='GET' and route_path.startswith('/v1/sessions/') and route_path.endswith('/stream'):
-                    parts=route_path.split('/')
-                    if len(parts)!=5: raise ValueError('Stream path invalid')
-                    session=self.sessions.get(parts[3])
-                    if not session or session['lost'] or not session.get('captures'): raise ConnectionError('Capture session unavailable')
-                    values=parse_qs(query,strict_parsing=True)
-                    if set(values)-{'after'} or len(values.get('after',[]))>1:raise ValueError('Invalid stream cursor')
-                    cursor=int(values.get('after',['-1'])[0])
-                    if not -1<=cursor<2**63:raise ValueError('Stream cursor range')
-                    streaming=True
-                    writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.rmlink.stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n')
-                    while not writer.is_closing() and not self.stopping.is_set() and self.sessions.get(parts[3]) is session and not session['lost']:
-                        rows=await session['captures'].read(cursor,128,1000)
-                        if rows['error']: break
-                        payload=b''.join(struct.pack('<QI',seq,len(frame))+frame for seq,frame in rows['records'])
-                        if not payload:
-                            payload=struct.pack('<QI',max(0,cursor),0) # transport keepalive, no synthetic sample
-                        if payload:
-                            writer.write(f'{len(payload):x}\r\n'.encode()+payload+b'\r\n')
-                            await asyncio.wait_for(writer.drain(),3)
-                            cursor=rows['cursor']
-                    writer.write(b'0\r\n\r\n')
-                    await writer.drain()
-                    writer.close()
+            while not writer.is_closing() and not self.stopping.is_set() and requests_served < 500:
+                code, response = 500, {'error': 'request_failed'}
+                streaming = False
+                keep_alive = False
+                idle_timeout = 3 if requests_served == 0 else 15
+                try:
+                    if requests_served == 0:
+                        header = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), idle_timeout)
+                    else:
+                        read_task = asyncio.create_task(reader.readuntil(b'\r\n\r\n'))
+                        stop_task = asyncio.create_task(self.stopping.wait())
+                        try:
+                            done, pending = await asyncio.wait(
+                                (read_task, stop_task),
+                                timeout=idle_timeout,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            for task in pending:
+                                task.cancel()
+                            if pending:
+                                await asyncio.gather(*pending, return_exceptions=True)
+                            if read_task not in done:
+                                return
+                            header = read_task.result()
+                        except BaseException:
+                            for task in (read_task, stop_task):
+                                if not task.done():
+                                    task.cancel()
+                            await asyncio.gather(read_task, stop_task, return_exceptions=True)
+                            raise
+                except (asyncio.IncompleteReadError, TimeoutError, ConnectionError, OSError):
                     return
-                response = await self.route(method, path, body); code = 200
-        except FlashJobError as exc:
-            code,response=exc.status,{'error':str(exc)[:400],
-                'code':'FlashCancelled' if exc.progress['phase']=='cancelled' else 'FlashFailed',
-                'progress':exc.progress,'write_completion_may_be_unknown':exc.progress.get('write_completion_may_be_unknown',False)}
-        except (ManagementError, FirmwareError) as exc:
-            code,response=400,{'error':str(exc),'code':'InvalidManagementRequest'}
-        except (ValueError, UnicodeError, json.JSONDecodeError, asyncio.LimitOverrunError):
-            code, response = 400, {'error': 'invalid_request'}
-        except asyncio.QueueFull: code, response = 429, {'error': 'request_queue_full'}
-        except TargetAccessError as exc:
-            busy=exc.code=='TargetBusy'
-            controlled=busy or exc.code in ('NoFreeBreakpoint','StartupEntryNotReached','StartupTimeout')
-            code,response=409 if controlled else 503,{'error':str(exc)[:400],'code':exc.code,'completed_operations':exc.completed,
-                'completed_bytes':getattr(exc,'completed_bytes',None),
-                'write_completion_may_be_unknown':not controlled}
-        except (OSError, ConnectionError, TimeoutError) as exc:
-            code, response = 503, {'error': str(exc)[:400], 'write_completion_may_be_unknown': True}
-        except asyncio.IncompleteReadError: pass
-        except Exception as exc: code, response = 500, {'error': type(exc).__name__}
+                requests_served += 1
+                try:
+                    if len(header) > 16384: raise ValueError('HTTP header limit')
+                    lines = header.decode('ascii').split('\r\n')
+                    method, path, version = lines[0].split(' ')
+                    headers = {}
+                    for line in lines[1:]:
+                        if not line: continue
+                        name, value = line.split(':', 1)
+                        name = name.strip().lower()
+                        if name in headers: raise ValueError('Duplicate HTTP header')
+                        headers[name] = value.strip()
+                    keep_alive = headers.get('connection', '').lower() == 'keep-alive'
+                    if 'origin' in headers or 'transfer-encoding' in headers:
+                        code, response, keep_alive = 403, {'error': 'browser_or_chunked_request_denied'}, False
+                    elif not hmac.compare_digest(headers.get('authorization', ''), 'Bearer ' + self.state.data['token']):
+                        code, response, keep_alive = 401, {'error': 'authentication_required'}, False
+                    else:
+                        length = int(headers.get('content-length', 0))
+                        if not 0 <= length <= MAX_PACKET_SIZE * PACKET_COUNT * 2 + 1024: raise ValueError('HTTP body limit')
+                        data = await asyncio.wait_for(reader.readexactly(length), 3)
+                        body = json.loads(data) if data else {}
+                        if not isinstance(body, dict): raise ValueError('Expected JSON object')
+                        route_path,_,query=path.partition('?')
+                        if method=='GET' and route_path.startswith('/v1/sessions/') and route_path.endswith('/stream'):
+                            parts=route_path.split('/')
+                            if len(parts)!=5: raise ValueError('Stream path invalid')
+                            session=self.sessions.get(parts[3])
+                            if not session or session['lost'] or not session.get('captures'): raise ConnectionError('Capture session unavailable')
+                            values=parse_qs(query,strict_parsing=True)
+                            if set(values)-{'after'} or len(values.get('after',[]))>1:raise ValueError('Invalid stream cursor')
+                            cursor=int(values.get('after',['-1'])[0])
+                            if not -1<=cursor<2**63:raise ValueError('Stream cursor range')
+                            streaming=True
+                            writer.write(b'HTTP/1.1 200 OK\r\nContent-Type: application/vnd.rmlink.stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\n\r\n')
+                            while not writer.is_closing() and not self.stopping.is_set() and self.sessions.get(parts[3]) is session and not session['lost']:
+                                rows=await session['captures'].read(cursor,128,1000)
+                                if rows['error']: break
+                                payload=b''.join(struct.pack('<QI',seq,len(frame))+frame for seq,frame in rows['records'])
+                                if not payload:
+                                    payload=struct.pack('<QI',max(0,cursor),0) # transport keepalive, no synthetic sample
+                                if payload:
+                                    writer.write(f'{len(payload):x}\r\n'.encode()+payload+b'\r\n')
+                                    await asyncio.wait_for(writer.drain(),3)
+                                    cursor=rows['cursor']
+                            writer.write(b'0\r\n\r\n')
+                            await writer.drain()
+                            return
+                        response = await self.route(method, path, body); code = 200
+                        if method == 'POST' and route_path == '/v1/shutdown':
+                            keep_alive = False
+                except FlashJobError as exc:
+                    code,response=exc.status,{'error':str(exc)[:400],
+                        'code':'FlashCancelled' if exc.progress['phase']=='cancelled' else 'FlashFailed',
+                        'progress':exc.progress,'write_completion_may_be_unknown':exc.progress.get('write_completion_may_be_unknown',False)}
+                except (ManagementError, FirmwareError) as exc:
+                    code,response=400,{'error':str(exc),'code':'InvalidManagementRequest'}
+                except (ValueError, UnicodeError, json.JSONDecodeError, asyncio.LimitOverrunError):
+                    code, response, keep_alive = 400, {'error': 'invalid_request'}, False
+                except asyncio.QueueFull: code, response = 429, {'error': 'request_queue_full'}
+                except TargetAccessError as exc:
+                    busy=exc.code=='TargetBusy'
+                    controlled=busy or exc.code in ('NoFreeBreakpoint','StartupEntryNotReached','StartupTimeout')
+                    code,response=409 if controlled else 503,{'error':str(exc)[:400],'code':exc.code,'completed_operations':exc.completed,
+                        'completed_bytes':getattr(exc,'completed_bytes',None),
+                        'write_completion_may_be_unknown':not controlled}
+                except (OSError, ConnectionError, TimeoutError) as exc:
+                    code, response = 503, {'error': str(exc)[:400], 'write_completion_may_be_unknown': True}
+                except asyncio.IncompleteReadError:
+                    return
+                except Exception as exc: code, response, keep_alive = 500, {'error': type(exc).__name__}, False
+                if streaming or writer.is_closing():
+                    return
+                if self.stopping.is_set() or requests_served >= 500:
+                    keep_alive = False
+                body_bytes = json.dumps(response, ensure_ascii=True).encode()
+                conn_header = 'Connection: keep-alive\r\nKeep-Alive: timeout=15, max=500' if keep_alive else 'Connection: close'
+                writer.write(f'HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: {len(body_bytes)}\r\n{conn_header}\r\nCache-Control: no-store\r\n\r\n'.encode() + body_bytes)
+                try:
+                    await asyncio.wait_for(writer.drain(), 3)
+                except (OSError, TimeoutError):
+                    return
+                if not keep_alive:
+                    return
         finally:
-            if streaming:
+            if not writer.is_closing():
                 writer.close()
-                with contextlib.suppress(OSError): await writer.wait_closed()
-                return
-            if writer.is_closing(): return
-            body = json.dumps(response, ensure_ascii=True).encode()
-            writer.write(f'HTTP/1.1 {code} Result\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n'.encode() + body)
-            with contextlib.suppress(OSError, TimeoutError): await asyncio.wait_for(writer.drain(), 3)
-            writer.close()
-            with contextlib.suppress(OSError): await writer.wait_closed()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
 
     async def close(self):
         self.stopping.set()

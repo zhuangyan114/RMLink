@@ -5,16 +5,20 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 
+const CRC32_TABLE = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  CRC32_TABLE[n] = c >>> 0;
+}
+
 export function decodeCaptureFrame(frame) {
   const r = Buffer.from(frame);
   if (r.length < 56 || r.toString('ascii',0,4) !== 'RML1' || r[4] !== 1 ||
       ![1,2,3].includes(r[5]) || r[6] < 1 || r[6] > 4 || r[7] || r.readUInt16LE(24) !== 1 || r.readUInt16LE(26) !== 32 ||
       r.readUInt32LE(20) !== r.length-32 || r.readUInt16LE(54) !== r.length-56 || r.readUInt32LE(16)!==r.readUInt32LE(32)) throw new Error('Invalid capture frame');
   let crc = 0xffffffff;
-  for (const byte of r.subarray(32)) {
-    crc ^= byte;
-    for (let i=0;i<8;i++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
-  }
+  for (let i = 32; i < r.length; i++) crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ r[i]) & 0xff];
   if (((crc ^ 0xffffffff) >>> 0) !== r.readUInt32LE(28)) throw new Error('Capture CRC mismatch');
   const result = {subscriptionId:r[6],kind:r[5],captureId:r.readUInt32LE(8),revision:r.readUInt32LE(12),
     sequence:r.readUInt32LE(32),timestampUs:r.readBigUInt64LE(36),durationUs:r.readUInt32LE(44),

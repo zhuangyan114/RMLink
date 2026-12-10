@@ -62,9 +62,17 @@ class UsbClient:
         for name in ('WinUsb_WritePipe', 'WinUsb_ReadPipe'):
             getattr(self.usb, name).argtypes = [ptr, C.c_ubyte, ptr, C.c_uint32, C.POINTER(C.c_uint32), ptr]
         try:
-            for path in self._paths():
+            paths = list(self._paths())
+            if not paths:
+                raise RuntimeError('No available RMLink WinUSB interface (no WinUSB device found; check USB&OTG port and WinUSB driver)')
+            busy = 0
+            mismatched_serials = []
+            for path in paths:
                 self.file = self.kernel.CreateFileW(path, 0xc0000000, 0, None, 3, 0x40000000, None)
                 if self.file in (None, C.c_void_p(-1).value):
+                    err = C.get_last_error()
+                    if err in (5, 32):  # ERROR_ACCESS_DENIED / ERROR_SHARING_VIOLATION
+                        busy += 1
                     self.file = None
                     continue
                 handle = ptr()
@@ -89,6 +97,7 @@ class UsbClient:
                     self.close()
                     continue
                 if serial is not None and self.serial != serial:
+                    mismatched_serials.append(self.serial)
                     self.close()
                     continue
                 interface = UsbInterface()
@@ -111,6 +120,10 @@ class UsbClient:
                 self._send(b'\x00\xff', pad=False)
                 self.packet_size = packet_size_from_info(self._receive(MAX_PACKET_SIZE))
                 return
+            if busy:
+                raise RuntimeError(f'No available RMLink WinUSB interface ({busy} interface(s) busy/occupied by another process); close other debug tools or check device occupancy')
+            if serial is not None and mismatched_serials:
+                raise RuntimeError(f'No available RMLink WinUSB interface matching serial {serial} (found: {", ".join(mismatched_serials)})')
             raise RuntimeError('No available RMLink WinUSB interface; check OTG cable, firmware and device occupancy')
         except BaseException:
             self.close()
@@ -121,24 +134,42 @@ class UsbClient:
         if not ok: raise C.WinError(C.get_last_error())
 
     @classmethod
-    def has_interfaces(cls):
+    def interface_paths(cls):
         if os.name != 'nt':
-            return False
+            return []
         setup = C.WinDLL('setupapi', use_last_error=True)
         setup.SetupDiGetClassDevsW.argtypes = [C.POINTER(GUID), W.LPCWSTR, W.HWND, W.DWORD]
         setup.SetupDiGetClassDevsW.restype = W.HANDLE
         setup.SetupDiEnumDeviceInterfaces.argtypes = [W.HANDLE, C.c_void_p, C.POINTER(GUID), W.DWORD, C.POINTER(InterfaceData)]
+        setup.SetupDiGetDeviceInterfaceDetailW.argtypes = [W.HANDLE, C.POINTER(InterfaceData), C.c_void_p, W.DWORD, C.POINTER(W.DWORD), C.c_void_p]
         setup.SetupDiDestroyDeviceInfoList.argtypes = [W.HANDLE]
         guid = GUID((C.c_ubyte * 16).from_buffer_copy(uuid.UUID(cls.GUID_TEXT).bytes_le))
         devices = setup.SetupDiGetClassDevsW(C.byref(guid), None, None, 0x12)
         if devices in (None, C.c_void_p(-1).value):
-            return False
+            return []
+        paths = []
         try:
-            interface = InterfaceData()
-            interface.size = C.sizeof(interface)
-            return bool(setup.SetupDiEnumDeviceInterfaces(devices, None, C.byref(guid), 0, C.byref(interface)))
+            index = 0
+            while True:
+                interface = InterfaceData()
+                interface.size = C.sizeof(interface)
+                if not setup.SetupDiEnumDeviceInterfaces(devices, None, C.byref(guid), index, C.byref(interface)):
+                    break
+                required = W.DWORD()
+                setup.SetupDiGetDeviceInterfaceDetailW(devices, C.byref(interface), None, 0, C.byref(required), None)
+                if required.value >= 8:
+                    detail = C.create_string_buffer(required.value)
+                    C.cast(detail, C.POINTER(W.DWORD))[0] = 8 if C.sizeof(C.c_void_p) == 8 else 6
+                    if setup.SetupDiGetDeviceInterfaceDetailW(devices, C.byref(interface), detail, required, None, None):
+                        paths.append(C.wstring_at(C.addressof(detail) + 4))
+                index += 1
         finally:
             setup.SetupDiDestroyDeviceInfoList(devices)
+        return paths
+
+    @classmethod
+    def has_interfaces(cls):
+        return bool(cls.interface_paths())
 
     def _paths(self):
         guid = GUID((C.c_ubyte * 16).from_buffer_copy(uuid.UUID(self.GUID_TEXT).bytes_le))

@@ -50,6 +50,7 @@ class Management:
     def __init__(self, connector):
         self.connector = connector
         self.firmware = FirmwareUpdates(connector, self.idle)
+        self._usb_scan_lock = asyncio.Lock()
 
     def idle(self, key):
         c = self.connector
@@ -85,7 +86,7 @@ class Management:
             return found
         if os.name != 'nt':
             return dict(devices=[], supported=False)
-        async with self.connector.refresh_lock:
+        async with self._usb_scan_lock:
             rows, excluded = [], []
             for key, broker in list(self.connector.brokers.items()):
                 if broker.failed or not getattr(broker.transport, 'native_usb', False):
@@ -120,6 +121,7 @@ class Management:
                 row['address'] = address
                 self.connector.devices[key] = Device(**{k: row[k] for k in Device.__dataclass_fields__})
                 self.connector.usb_serials[key] = row['usb_serial']
+                self.connector.reset_backoff(key)
             if state_dirty:
                 self.connector.state.save()
             return dict(devices=rows, supported=True)
@@ -128,7 +130,7 @@ class Management:
         c = self.connector
         if type(enabled) is not bool:
             raise ManagementError('Wi-Fi 开关参数必须为布尔值')
-        async with c.refresh_lock:
+        async with c.device_lock(key):
             self.idle(key)
             if key in self.firmware.uploads:
                 raise FirmwareError('设备正在升级固件，请先完成或取消升级')
@@ -148,7 +150,8 @@ class Management:
                                 await broker.close()
                                 saved = c.state.data['paired'].get(key, {})
                                 if saved.get('auto_connect', True):
-                                    await c._refresh()
+                                    c.reset_backoff(key)
+                                    await c._refresh_device_locked(key, respect_backoff=False)
                             return dict(wifi_enabled=enabled,
                                         message='已开启板端 Wi-Fi' if enabled else '已关闭板端 Wi-Fi')
                         if reply[2] == 3:
@@ -177,10 +180,11 @@ class Management:
         commands = []
         provision(lambda command: commands.append(command) or bytes([0x80, command[1], 0]),
                   body.get('ssid'), body.get('password'))
-        async with c.refresh_lock:
+        async with c.device_lock(key):
             self.idle(key)
             c.switching.add(key)
             try:
+                c.reset_backoff(key)
                 broker = c.brokers.get(key)
                 if broker and getattr(broker.transport, 'native_usb', False):
                     info=(await broker.submit('wifi-status',[b'\x80\x00'],'background'))[0]
@@ -254,27 +258,42 @@ class Management:
                 saved['alias'] = alias.strip()
                 c.state.save()
                 return dict(device_id=key, alias=saved['alias'])
-            async with c.refresh_lock:
+            async with c.device_lock(key):
                 self.idle(key)
                 if path == '/v1/connect':
                     saved['auto_connect'] = True
                     c.state.save()
-                    await c._refresh()
-                    return dict(device_id=key, connected=key in c.brokers and not c.brokers[key].failed,
-                                error=c.connection_errors.get(key))
-                broker = c.brokers.pop(key, None)
-                c.board_links.pop(key, None)
-                if broker:
-                    await broker.close()
-                if path == '/v1/disconnect':
-                    saved['auto_connect'] = False
+                    c.reset_backoff(key)
+                    await c._refresh_device_locked(key, respect_backoff=False)
+                    connected = key in c.brokers and not c.brokers[key].failed
+                    if not connected and saved.get('transport', 'auto') in ('auto', 'wifi'):
+                        need_discover = True
+                    else:
+                        need_discover = False
                 else:
-                    del c.state.data['paired'][key]
-                    prefs = c.state.data.get('preferences', {})
-                    if prefs.get('default_device') == key:
-                        prefs.pop('default_device')
-                c.state.save()
-                return dict(device_id=key, connected=False, paired=path != '/v1/unpair')
+                    need_discover = False
+                    broker = c.brokers.pop(key, None)
+                    c.board_links.pop(key, None)
+                    c.reset_backoff(key)
+                    if broker:
+                        await broker.close()
+                    if path == '/v1/disconnect':
+                        saved['auto_connect'] = False
+                    else:
+                        del c.state.data['paired'][key]
+                        prefs = c.state.data.get('preferences', {})
+                        if prefs.get('default_device') == key:
+                            prefs.pop('default_device')
+                    c.state.save()
+                    return dict(device_id=key, connected=False, paired=path != '/v1/unpair')
+            if need_discover:
+                await c._discover_only()
+                async with c.device_lock(key):
+                    if key in c.state.data['paired'] and c.state.data['paired'][key].get('auto_connect', True):
+                        c.reset_backoff(key)
+                        await c._refresh_device_locked(key, respect_backoff=False)
+            return dict(device_id=key, connected=key in c.brokers and not c.brokers[key].failed,
+                        error=c.connection_errors.get(key))
         parts = path.split('/')
         if len(parts) == 5 and parts[1:3] == ['v1', 'devices']:
             key, action = parts[3:]

@@ -679,7 +679,7 @@ esp_err_t rmlink_network_init(void)
     uint8_t mac[6]; esp_efuse_mac_get_default(mac);
     char hostname[32]; snprintf(hostname, sizeof(hostname), "rmlink-%02x%02x%02x", mac[3], mac[4], mac[5]);
     if (mdns_init() == ESP_OK) {
-        mdns_hostname_set(hostname); mdns_instance_name_set("RMLink development");
+        mdns_hostname_set(hostname); mdns_instance_name_set(hostname);
         mdns_service_add(NULL, "_rmlink", "_tcp", CONFIG_RMLINK_TCP_PORT, NULL, 0);
     }
     if (xTaskCreate(connection_task, "rmlink_wifi", 4096, NULL, 4, &s_manager) != pdPASS) return ESP_ERR_NO_MEM;

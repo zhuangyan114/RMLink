@@ -1,5 +1,6 @@
 """Shared service subscriptions: one probe stream, bounded independent consumers."""
 import asyncio
+import itertools
 import struct
 import time
 from collections import deque
@@ -290,11 +291,17 @@ class Subscriptions:
         if type(after) is not int or after< -1 or type(limit) is not int or not 1<=limit<=256 or type(wait_ms) is not int or not 0<=wait_ms<=5000:
             raise ValueError('Invalid stream cursor/limit/timeout')
         async with self.condition:
-            if not any(seq>after for seq,_ in self.records) and not self.error:
+            if not (self.records and self.records[-1][0]>after) and not self.error:
                 try: await asyncio.wait_for(self.condition.wait(),wait_ms/1000)
                 except TimeoutError: pass
-            rows=[(seq,frame) for seq,frame in self.records if seq>after][:limit]
-            gap=self.records[0][0]-after-1 if self.records and after>=0 else 0
+            if self.records and self.records[-1][0]>after:
+                first_seq=self.records[0][0]
+                start=max(0,after+1-first_seq)
+                rows=list(itertools.islice(self.records,start,start+limit))
+                gap=first_seq-after-1 if after>=0 else 0
+            else:
+                rows=[]
+                gap=self.records[0][0]-after-1 if self.records and after>=0 else 0
             return {'records': rows,
                     'cursor':rows[-1][0] if rows else after,'consumer_gap':max(0,gap),
                     'host_history_evicted':self.host_dropped,

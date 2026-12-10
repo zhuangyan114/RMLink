@@ -12,6 +12,8 @@
 
 ## 修改记录
 
+- 2026-12-10 · 优化 · [优化客户端连接可靠性、并发解耦与交互响应速度（0.3.8）](2026-12-10-client-responsiveness-and-connection.md)
+
 - 2026-11-22 · Bug · [支持 `write_memory` 按 8/16/32 位 MEM-AP 宽度写入以修复 Watch 亚字变量写入失败（上位机 0.3.6）](2026-11-22-subword-write-memory.md)
 
 - 2026-11-22 · Bug · [修复高负载采样下 mDNS 饥饿耗尽 Wi-Fi 动态 RX 缓冲导致的无线卡顿与断联（固件 0.3.6）](2026-11-22-mdns-rx-buffer-starvation.md)
