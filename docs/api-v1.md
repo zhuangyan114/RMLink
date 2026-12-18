@@ -4,15 +4,15 @@
 
 客户端使用 `Bearer` Token 鉴权（保存在当前用户受 ACL 保护的 `%USERPROFILE%\.rmlink\connector.json`，公开 SDK 会自动读取，不要把 Token 写进日志或暴露给外部网页）。
 
-> 标准无线 CMSIS-DAP 由 OpenOCD 直连探针 TCP `3241`，不经过本机 HTTP 接口；本页对应增强模式（`probe: "rmlink"`）和第三方 SDK 接入。完整烧录线协议见 [缓存烧录协议](buffered-flash-protocol.md)，录制文件格式见 [录制格式](recording-format.md)，目标范围见 [统一目标算法包](shared-target-package.md)。
+> 0.4.0 的配对、发现、设备别名、网络管理和 OpenOCD 代理详见[局域网接口](lan-040.md)。控制和采样均使用 TLS。Orbit 仍使用本机增强接口。
 
 ## 设备、会话与传输
 
 - `GET /v1/capabilities`：返回 API 版本、支持的目标命令、订阅类型及字段/周期上限。
 - `POST /v1/sessions`：传入 `{"device_id":"..."}` 创建租约，返回 `session_id`、`heartbeat_seconds`（5 秒）、`expiry_seconds`（30 秒）和协商的 `packet_size`。单台服务最多允许 64 个租约，每台物理探针同时只有一个控制 owner。
 - `DELETE /v1/sessions/{id}`：停止该会话名下订阅、清理本会话临时断点并释放 owner。
-- `POST /v1/transport`：传入 `{"device_id":"...","transport":"auto"|"usb"|"wifi","connect":true}` 切换传输偏好（`connect` 默认为 `true`；新配对设备默认 `"auto"`，有线优先、拔线回退 Wi-Fi）。仅在该设备没有活动 owner、OTA 或未关闭租约时允许执行，忙时返回 HTTP `409`（`code: "TargetBusy"`）；从有线切向 Wi-Fi 时若板端 Wi-Fi 曾被关闭且已配网，服务会先通过 `0x80/19` 重新启用并等待获取有效 IP。`/v1/status` 与 `/v1/devices` 同时返回 `preferred_transport`、`active_transport`、`transport` 及板端只读链路快照 `board_link`。
-- `GET / POST /v1/devices/{id}/wifi`：查询网络状态（含 `wifi_enabled`），或通过 USB 写入热点凭据，或仅传 `{"enabled": true|false}` 远程开关板端 Wi-Fi（空闲时可用，不拔除原生 USB）。
+- `POST /v1/transport`：传入 `{"device_id":"...","transport":"auto"|"usb"|"wifi","connect":true}` 切换传输偏好（`connect` 默认为 `true`；新配对设备默认 `"auto"`，有线优先、拔线回退 Wi-Fi）。仅在该设备没有活动 owner、OTA 或未关闭租约时允许执行，忙时返回 HTTP `409`（`code: "TargetBusy"`）；从有线切向 Wi-Fi 时若板端 Wi-Fi 曾被关闭且已配网，服务会先通过 `0x80/19`（十六进制子码 `0x13`）重新启用并等待获取有效 IP。`/v1/status` 与 `/v1/devices` 同时返回 `preferred_transport`、`active_transport`、`transport` 及板端只读链路快照 `board_link`。
+- `GET / POST /v1/devices/{id}/wifi`：查询网络状态（含 `wifi_enabled`），或通过 USB 或已授权无线连接写入网络配置，或仅传 `{"enabled": true|false}` 远程开关板端 Wi-Fi（空闲时可用，不拔除原生 USB）。
 
 在 Orbit 中使用 `"probe": "rmlink"` 时，如果恰好只有一台已配对在线设备可省略 `rmlinkDeviceId`，多台设备时返回 `AmbiguousDevice`。若目标已被其他会话占用，`target/connect` 返回 HTTP `409`（`code: "TargetBusy"`、`write_completion_may_be_unknown: false`），不会抢占现有会话。
 
@@ -80,7 +80,12 @@
 | `RMS2` | bit8 (`256`) | `RMC2` 分组打包（20 B 共享组头 + 最多 4096 B / 1..73 条），大幅减少每帧头部开销 |
 | `RMS3` | bit9 (`512`) | `RMC3` 分组打包，支持按组内上一条样本逐字节 XOR 后做零游程压缩（载荷 24..352 B） |
 | `RMS4` | bit12 (`4096`) | 仅在 `realtime=true` 新开 TCP 流时协商（需同时具备 bit9）。保留 `RMC3/RMC2` 编码，板端启用非阻塞发送与 `max(2.5s, 宽限剩余)` 批次总时限，超时即断流以免阻塞新采样 |
+| `RMW3` / `RMW4` | bit13 (`8192`) | 在对应 `RMS3` / `RMS4` 原有能力和策略基础上，允许探针通过同一 Wi-Fi 采集连接上报 RSSI |
 | `USB_PULL` | `0x81/16` | 有线模式备用拉取（每次最多 52 B 分片），新版固件优先使用独立 USB Bulk 连续流；与 TCP 数据绑定互斥 |
+
+只有以 `RMW3` 或 `RMW4` 绑定的连接会在完整采样组之间收到 5 字节记录 `RMR1` + `int8`。固件约每秒发送一次，暂停采样或 RTT 静默时也可单独发送。有效范围为 −127 到 −1 dBm，0 表示当前无法读取。旧版连接仍使用原有线格式，能力协商与版本号无关。
+
+连接服务在解码时分离信号记录。它计入接收字节数，不进入公开 `RML1` 帧、游标、录制或 Timeline 进度。已有的 `GET /v1/devices/{id}/metrics` 返回当前 Wi-Fi 调试会话的 `rssi_dbm`，只读服务缓存。收到无效值、断流、切换会话或超过 3 秒未收到刷新时返回 `null`。
 
 ### 固件侧缓存与无线参数（0.3.4 起）
 

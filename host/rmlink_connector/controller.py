@@ -11,7 +11,7 @@ from . import __version__
 from .client import RMLinkError
 from .firmware import repository_name
 from .local_service import ClientError, LocalService, run_powershell_script
-from .telemetry import Rates
+from .telemetry import Rates, RSSI_TTL, valid_rssi
 
 
 class SignalReader:
@@ -27,10 +27,11 @@ class SignalReader:
         self.value = None
         self.observed = 0
 
-    def sample(self, device):
-        key = (device['device_id'] if device and device.get('connected')
-               and device.get('transport', 'wifi') == 'wifi' else None)
-        busy = bool(device and device.get('owner'))
+    def sample(self, device, metrics=None):
+        wifi = bool(device and device.get('connected') and device.get('transport', 'wifi') == 'wifi')
+        busy = wifi and bool(device.get('owner'))
+        # Changing to a stream invalidates even an in-flight idle query.
+        key = device['device_id'] if wifi and not busy else None
         now = time.monotonic()
         with self.lock:
             if key != self.device_id:
@@ -38,19 +39,18 @@ class SignalReader:
                 self.generation += 1
                 self.value = None
                 self.observed = 0
-            if key and not busy and not self.pending and now - self.started >= 2:
+            if busy and metrics and metrics.get('device_id') == device['device_id'] and metrics.get('connected'):
+                return valid_rssi(metrics.get('rssi_dbm'))
+            if key and not self.pending and now - self.started >= 2:
                 self.pending = True
                 self.started = now
                 threading.Thread(target=self._read, args=(key, self.generation), daemon=True).start()
-            return self.value if key and now - self.observed <= 3 else None
+            return self.value if key and now - self.observed <= RSSI_TTL else None
 
     def _read(self, key, generation):
         try:
             result = self.controller.call('GET', f'/v1/devices/{key}/wifi')
-            value = result.get('rssi_dbm') if result.get('connected') else None
-            # Firmware uses zero when it cannot read the AP information.
-            if not isinstance(value, int) or not -127 <= value < 0:
-                value = None
+            value = valid_rssi(result.get('rssi_dbm')) if result.get('connected') else None
         except (ClientError, RMLinkError, OSError, ValueError):
             value = None
         with self.lock:
@@ -126,12 +126,27 @@ class Controller:
         if reason == 'not_found':
             raise ClientError('找不到所选设备，请运行 rmlink devices 刷新列表')
         if reason == 'none':
-            raise ClientError('尚未发现设备，请连接 USB&OTG 接口，或确认电脑热点与设备 Wi-Fi 在线')
+            raise ClientError('尚未发现设备，请连接 USB&OTG 接口，或确认电脑与设备在同一局域网')
         raise ClientError('发现多台设备，请用 --device 指定，或用 rmlink config default 设置默认设备')
 
-    def scan(self):
-        result = self.call('GET', '/v1/usb-devices')
-        return dict(devices=self.call('GET', '/v1/devices'), usb_scan_supported=result['supported'])
+    def scan(self, ip=None):
+        return self.call('POST', '/v1/discover', {'ip':ip} if ip else {})
+
+    def wait_pair(self, result, display):
+        if result.get('state') != 'waiting':
+            return result
+        path = '/v1/pair/' + result['request_id']
+        display('核对灯序 ' + ' '.join(result['colors']) + '，一致后短按，长按拒绝。60 秒内有效')
+        try:
+            while result.get('state') == 'waiting':
+                time.sleep(0.4)
+                result = self.call('GET', path)
+        except KeyboardInterrupt:
+            self.call('DELETE', path)
+            raise
+        if result.get('state') != 'paired':
+            raise ClientError(result.get('error') or '配对请求已取消')
+        return result
 
     def device_action(self, action, device=None, transport=None):
         device = device or self.select()

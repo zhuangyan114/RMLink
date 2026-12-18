@@ -128,6 +128,7 @@ static enum ui_color ui_step(ui_state_t *state, uint32_t now_ms, bool pressed,
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "rmlink_network.h"
+#include "rmlink_tls.h"
 #if CONFIG_DEBUG_PROBE_IFACE_SWD
 #include "rmlink_executor.h"
 #endif
@@ -182,11 +183,33 @@ static esp_err_t show_color(enum ui_color color)
     return err;
 }
 
+/* A new physical press after the entire comparison sequence is required. */
+static atomic_int pair_state;
+static atomic_uint pair_pattern, pair_start, feedback_until;
+static atomic_bool accepted;
+
+bool rm_pair_begin(uint32_t sequence)
+{
+    if (!s_ui_initialized || s_ui_init_error || s_led_error || pair_state) return false;
+    pair_pattern=sequence;
+    pair_start=(uint32_t)(esp_timer_get_time()/1000);
+    pair_state=1;
+    return true;
+}
+int rm_pair_status(void) { return pair_state; }
+void rm_pair_end(bool ok)
+{
+    accepted=ok;
+    feedback_until=(uint32_t)(esp_timer_get_time()/1000)+900;
+    pair_state=0;
+}
+
 static void ui_task(void *unused)
 {
     (void)unused;
     ui_state_t state = {0};
     enum ui_color shown = UI_RED;
+    bool armed=false, suppress=false;
     for (;;) {
         bool wifi_enabled = rmlink_network_is_enabled();
         bool wifi_connected = rmlink_network_is_connected();
@@ -201,9 +224,34 @@ static void ui_task(void *unused)
         bool busy = false;
 #endif
         bool toggle_wifi = false;
+        uint32_t now=(uint32_t)(esp_timer_get_time()/1000);
+        bool down=state.pressed;
         enum ui_color color = ui_step(&state, (uint32_t)(esp_timer_get_time() / 1000),
             gpio_get_level(CONFIG_RMLINK_UI_KEY_GPIO) == 0,
             wifi_enabled, wifi_connected, usb_mounted, active_transport, busy, &toggle_wifi);
+        if (pair_state) {
+            uint32_t elapsed=now-pair_start;
+            unsigned step=(elapsed%6500)/500;
+            color=step<10 && elapsed%500<350 ?
+                (enum ui_color)(1+((pair_pattern>>(step*2))&3)) : UI_OFF;
+            if (!state.pressed && !down && !state.raw_pressed && elapsed>=5000) armed=true;
+            int pending=1;
+            if (toggle_wifi || busy || s_led_error)
+                atomic_compare_exchange_strong(&pair_state,&pending,-1);
+            else if (armed && down && !state.pressed && !state.long_press_sent)
+                atomic_compare_exchange_strong(&pair_state,&pending,2);
+            suppress=state.pressed || state.raw_pressed;
+            toggle_wifi=false;
+        } else {
+            armed=false;
+            if (suppress) {
+                toggle_wifi=false;
+                if (!state.pressed && !state.raw_pressed) suppress=false;
+            }
+            uint32_t remaining=feedback_until-now;
+            if (remaining && remaining<=900)
+                color=(remaining%300>150) ? (accepted ? UI_GREEN : UI_YELLOW) : UI_OFF;
+        }
         if (toggle_wifi) {
             bool next_enabled = !wifi_enabled;
             rmlink_network_set_enabled(next_enabled);
@@ -265,6 +313,9 @@ esp_err_t rmlink_ui_init(void)
 }
 #endif
 #elif !defined(RMLINK_UI_HOST_TEST)
+bool rm_pair_begin(uint32_t sequence) { (void)sequence; return false; }
+int rm_pair_status(void) { return 0; }
+void rm_pair_end(bool ok) { (void)ok; }
 esp_err_t rmlink_ui_init(void) { return ESP_OK; }
 void rmlink_ui_diagnostics(uint8_t output[20])
 {

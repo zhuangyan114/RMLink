@@ -4,6 +4,8 @@ import json
 import math
 from pathlib import Path
 import time
+import sys
+from .secure import modern
 import urllib.error
 
 from .client import RMLinkError
@@ -146,11 +148,20 @@ def upgrade_firmware(controller, terminal, file=None, latest=False, repository=N
         raise
     if not wait:
         return result
+    authorize = (modern(image.get('version')) and not modern(status.get('version'))
+                 and device.get('active_transport')=='wifi')
     waiting_since = time.monotonic()
     deadline = waiting_since + 90
     while time.monotonic() < deadline:
         progress(100, f'等待设备重连并确认新固件…  已等待 {int(time.monotonic() - waiting_since)} 秒')
         try:
+            if authorize:
+                row = _find_device(controller, device['device_id'])
+                if row and row.get('security')=='pair_required':
+                    req=controller.device_action('pair',row)
+                    controller.wait_pair(req,lambda text: progress(100,text) if interactive
+                                         else print(text,file=sys.stderr,flush=True))
+                    authorize=False
             current = controller.call('GET', path)
             if current.get('elf_sha256') == image['elf_sha256'] and current.get('boot_state') == 2:
                 return dict(state='boot_confirmed', version=current['version'], elf_sha256=image['elf_sha256'])
@@ -178,7 +189,15 @@ def _format_device_row(device, current_id=None, default_id=None):
     badge = f'[{"·".join(tags)}] ' if tags else ''
     online = f'在线 · {transport_text(device)}' if device.get('connected') else '离线'
     paired = '已配对' if device.get('paired') else '未配对'
-    return f'{badge}{device_title(device)}  ·  {device["device_id"]}  ·  {paired}  ·  {online}'
+    if not device.get('connected') and device.get('discovery_sources'):
+        online={'busy':'其他电脑使用中','connected':'其他电脑已连接','pairing':'等待配对'}.get(device.get('availability'),'已发现')
+    if device.get('security')=='pair_required' and device.get('paired'):
+        paired='待重新授权'
+    if device.get('security')=='legacy':
+        paired+=' · 旧版无线未加密'
+    ip=device.get('address')
+    address=f'  ·  {ip}' if ip and ip!='0.0.0.0' else ''
+    return f'{badge}{device_title(device)}  ·  {device["device_id"]}{address}  ·  {paired}  ·  {online}'
 
 
 def _device_options(devices, current_id=None, default_id=None, include_refresh=True):
@@ -212,13 +231,16 @@ def pick_device(controller, terminal, title='选择设备', scan_first=False, de
         if not devices:
             choice = terminal.menu(
                 title,
-                [('r', '重新扫描设备')],
-                description=description or '未发现可用设备，请连接 USB&OTG 或确认 2.4 GHz 热点在线',
+                [('r', '重新扫描设备'), ('a','按 IP 添加')],
+                description=description or '未发现可用设备，请连接 USB&OTG 或确认路由器或热点在线',
                 notice=notice,
                 notice_role=notice_role,
             )
             if choice is None:
                 return None
+            if choice=='a':
+                devices=add_ip(controller,terminal,devices)
+                continue
             _show_busy(terminal, title, '正在重新扫描设备…')
             devices = controller.scan()['devices']
             _flush_input(terminal)
@@ -269,7 +291,7 @@ def ensure_device(controller, terminal, title='选择设备', scan_first=False):
     elif reason == 'not_found':
         desc = '此前选定或默认设备当前不在线，请重新选择设备'
     else:
-        desc = '尚未发现设备，请连接 USB&OTG 或确认 2.4 GHz 热点在线'
+        desc = '尚未发现设备，请连接 USB&OTG 或确认路由器或热点在线'
     return pick_device(controller, terminal, title=title, scan_first=False, description=desc)
 
 
@@ -280,6 +302,28 @@ def _find_device(controller, device_id, rescan=False):
         status = controller.runtime.status()
         devices = status.get('devices', []) if status else []
     return next((d for d in devices if d['device_id'] == device_id), None)
+
+
+def ui_pair(controller, terminal, device):
+    _show_busy(terminal,'设备授权','正在建立安全连接…')
+    req=controller.device_action('pair',device)
+    if req.get('state')=='waiting':
+        controller.wait_pair(req,lambda text: _show_busy(terminal,'按键配对',text))
+
+
+def ui_peers(controller, terminal, key):
+    path=f'/v1/devices/{key}/peers'
+    while True:
+        result=controller.call('GET',path)
+        options=[(str(i+1),peer + (' · 本机' if peer==result['current'] else ''))
+                 for i,peer in enumerate(result['peers'])]
+        options.append(('c','通过 USB 清空所有授权'))
+        choice=terminal.menu('电脑授权',options,description='选择一台电脑撤销其访问权限')
+        if choice is None: return
+        data={'action':'clear'} if choice=='c' else dict(action='revoke',peer=result['peers'][int(choice)-1])
+        if view(terminal,'确认撤销授权',data,confirm=True,confirm_label='确认撤销'):
+            controller.call('POST',path,data)
+            return
 
 
 def ui_device_detail(controller, terminal, device_id):
@@ -319,6 +363,7 @@ def ui_device_detail(controller, terminal, device_id):
             alias_key = str(idx); idx += 1
             options.append((str(idx), '取消配对'))
             unpair_key = str(idx)
+            options.extend([("p","重新授权本机"),("c","清除设备别名"),("m","管理已授权电脑")])
         choice = terminal.menu('设备操作', options, selected=selected, description=desc,
                                notice=notice, notice_role=notice_role)
         if choice is None:
@@ -328,7 +373,7 @@ def ui_device_detail(controller, terminal, device_id):
         notice_role = 'good'
         if not device.get('paired'):
             if choice == '1':
-                controller.device_action('pair', device)
+                ui_pair(controller, terminal, device)
                 controller.device_id = device_id
                 notice = '配对成功，已设为当前设备'
                 selected = 0
@@ -350,6 +395,15 @@ def ui_device_detail(controller, terminal, device_id):
                 controller.set_default(device_id)
                 controller.device_id = device_id
                 notice = f'已将 {device_title(device)} 设为默认设备'
+        elif choice == 'p':
+            ui_pair(controller,terminal,device)
+            notice='已完成授权'
+        elif choice == 'm':
+            ui_peers(controller,terminal,device_id)
+        elif choice == 'c':
+            if view(terminal,'清除设备别名',dict(device_id=device_id),confirm=True,confirm_label='确认清除'):
+                controller.set_alias(device_id,'')
+                notice='设备别名已清除'
         elif choice == alias_key:
             alias = ask(terminal, '  新设备别名（留空回车取消） › ')
             if alias is None or not alias.strip():
@@ -369,6 +423,11 @@ def ui_device_detail(controller, terminal, device_id):
             notice_role = 'muted'
 
 
+def add_ip(controller,terminal,devices):
+    ip=ask(terminal,'  RMLink 局域网 IPv4 地址 › ')
+    return controller.scan(ip.strip())['devices'] if ip and ip.strip() else devices
+
+
 def ui_devices(controller, terminal):
     notice = ''
     notice_role = 'good'
@@ -381,13 +440,16 @@ def ui_devices(controller, terminal):
         if not devices:
             choice = terminal.menu(
                 '设备管理',
-                [('r', '重新扫描设备')],
+                [('r', '重新扫描设备'), ('a','按 IP 添加')],
                 description='未发现可用设备，请连接 USB&OTG 或检查 Wi-Fi / 电脑热点',
                 notice=notice,
                 notice_role=notice_role,
             )
             if choice is None:
                 return
+            if choice=='a':
+                devices=add_ip(controller,terminal,devices)
+                continue
             _show_busy(terminal, '设备管理', '正在重新扫描设备…')
             devices = controller.scan()['devices']
             _flush_input(terminal)
@@ -396,6 +458,7 @@ def ui_devices(controller, terminal):
             continue
         options, use_short_keys = _device_options(devices, controller.device_id, default_id, include_refresh=True)
         refresh_key = 'r' if use_short_keys else 'refresh'
+        options.append(('a','按 IP 添加'))
         choice = terminal.menu(
             '设备管理',
             options,
@@ -407,6 +470,9 @@ def ui_devices(controller, terminal):
         if choice is None:
             return
         selected = next((i for i, opt in enumerate(options) if opt[0] == choice), 0)
+        if choice=='a':
+            devices=add_ip(controller,terminal,devices)
+            continue
         if choice == refresh_key:
             _show_busy(terminal, '设备管理', '正在刷新设备列表…')
             devices = controller.scan()['devices']
@@ -459,7 +525,7 @@ def ui_connection(controller, terminal):
             ('4', f'{"●" if pref == "usb" else "○"} 固定为 USB'),
             ('5', f'{"●" if pref == "wifi" else "○"} 固定为 Wi-Fi'),
         ]
-        options = conn_options + mode_options
+        options = conn_options + mode_options + [('6','接管空闲设备'),('7','启动 OpenOCD 代理')]
         choice = terminal.menu('连接与通道', options, selected=selected, description=desc,
                                notice=notice, notice_role=notice_role)
         if choice is None:
@@ -488,6 +554,15 @@ def ui_connection(controller, terminal):
                     notice, notice_role = '连接已刷新', 'good'
                 else:
                     notice, notice_role = f'重连未建立：{result.get("error") or "请检查设备是否在线"}', 'warning'
+            elif choice == '6':
+                controller.call('POST','/v1/connect',dict(device_id=device_id,takeover=True))
+                notice,notice_role='已接管','good'
+            elif choice == '7':
+                result=controller.call('POST','/v1/openocd',dict(device_id=device_id))
+                try:
+                    view(terminal,'OpenOCD 代理 · 返回即关闭',result)
+                finally:
+                    controller.call('DELETE','/v1/openocd')
             elif choice in ('3', '4', '5'):
                 mode = {'3': 'auto', '4': 'usb', '5': 'wifi'}[choice]
                 _show_busy(terminal, '连接与通道', f'正在切换通道为 {preference_text(mode)}…')
@@ -504,19 +579,52 @@ def ui_connection(controller, terminal):
             notice, notice_role = str(error), 'warning'
 
 
+def ui_networks(controller, terminal, path):
+    result=controller.call('GET',path)
+    rows=result['profiles']
+    options=[(str(i+1),row['ssid']+('  · 当前连接' if row['active'] else '')) for i,row in enumerate(rows)]
+    options.extend([('a','添加网络'),('d','连接诊断')])
+    choice=terminal.menu('已保存网络',options,description='按优先级排列，选择网络可更改密码、排序、切换或删除')
+    if choice is None: return
+    if choice=='d':
+        view(terminal,'连接诊断',result)
+        return
+    if choice=='a':
+        ssid=ask(terminal,'  2.4 GHz 网络名称 › ')
+        if not ssid: return
+        data=dict(action='add',ssid=ssid)
+    else:
+        row=rows[int(choice)-1]
+        action=terminal.menu(row['ssid'],[('1','立即切换'),('2','修改密码'),('3','调整优先级'),('4','删除网络')])
+        if action is None: return
+        data=dict(ssid=row['ssid'],action=('switch','edit','priority','remove')[int(action)-1])
+    if data['action'] in ('edit','add'):
+        password=ask(terminal,'  密码（隐藏输入，开放网络留空） › ',secret=True)
+        if password is None: return
+        data['password']=password
+    elif data['action']=='priority':
+        pos=ask(terminal,f'  优先级 1–{len(rows)} › ')
+        if not pos: return
+        data['position']=int(pos)
+    elif not view(terminal,'确认网络操作',data,confirm=True,confirm_label='确认操作'):
+        return
+    view(terminal,'网络管理',controller.call('POST',path,data))
+
+
 def ui_wifi(controller, terminal):
     options = [
         ('1', '查看设备网络状态'),
-        ('2', '通过 USB 配置 Wi-Fi'),
+        ('2', '添加并连接 2.4 GHz 网络'),
         ('3', '开启板端 Wi-Fi'),
         ('4', '关闭板端 Wi-Fi'),
         ('5', '检查电脑 2.4 GHz 热点'),
+        ('6', '管理已保存网络与优先级'),
     ]
     selected = 0
     notice = ''
     notice_role = 'good'
     while True:
-        choice = terminal.menu('Wi-Fi 与热点', options, selected=selected,
+        choice = terminal.menu('Wi-Fi 网络管理', options, selected=selected,
                                description='配置探针 Wi-Fi 凭据、开关板端 Wi-Fi 或检查本机热点',
                                notice=notice, notice_role=notice_role)
         if choice is None:
@@ -530,13 +638,13 @@ def ui_wifi(controller, terminal):
             _flush_input(terminal)
             view(terminal, '电脑热点', hotspot_info)
             continue
-        device = ensure_device(controller, terminal, title='Wi-Fi 与热点 · 选择设备', scan_first=False)
+        device = ensure_device(controller, terminal, title='Wi-Fi 网络管理 · 选择设备', scan_first=False)
         if device is None:
             continue
         path = f'/v1/devices/{device["device_id"]}/wifi'
         try:
             if choice == '1':
-                _show_busy(terminal, 'Wi-Fi 与热点', '正在查询设备网络状态…')
+                _show_busy(terminal, 'Wi-Fi 网络管理', '正在查询设备网络状态…')
                 wifi_info = controller.call('GET', path)
                 _flush_input(terminal)
                 view(terminal, '网络状态', wifi_info)
@@ -549,13 +657,15 @@ def ui_wifi(controller, terminal):
                 if password is None:
                     notice, notice_role = '已取消 Wi-Fi 配网', 'muted'
                     continue
-                _show_busy(terminal, 'Wi-Fi 与热点', '正在通过 USB 下发 Wi-Fi 配置…')
+                _show_busy(terminal, 'Wi-Fi 网络管理', '正在下发 Wi-Fi 配置…')
                 result = controller.call('POST', path, dict(ssid=ssid, password=password))
                 _flush_input(terminal)
                 view(terminal, 'Wi-Fi 配置', result)
+            elif choice=='6':
+                ui_networks(controller,terminal,path+'/profiles')
             elif choice in ('3', '4'):
                 enabled = choice == '3'
-                _show_busy(terminal, 'Wi-Fi 与热点', '正在开启板端 Wi-Fi…' if enabled else '正在关闭板端 Wi-Fi…')
+                _show_busy(terminal, 'Wi-Fi 网络管理', '正在开启板端 Wi-Fi…' if enabled else '正在关闭板端 Wi-Fi…')
                 controller.call('POST', path, dict(enabled=enabled))
                 _flush_input(terminal)
                 notice = '板端 Wi-Fi 已开启' if enabled else '板端 Wi-Fi 已关闭（USB 保持可用）'
@@ -866,7 +976,7 @@ def monitor(controller, terminal, interval=1, count=0, as_json=False):
         status = controller.runtime.status()
         current = _find_device(controller, device['device_id']) or device
         metrics = controller.metrics(current)
-        metrics['rssi_dbm'] = signal.sample(current)
+        metrics['rssi_dbm'] = signal.sample(current, metrics)
         terminal.draw(dashboard(status, current, metrics, metrics['rates'], width=terminal.size().columns,
                                 monitor=True, height=terminal.size().lines,
                                 default_device=controller.default_device()))
@@ -904,7 +1014,7 @@ def shell(controller, terminal):
                             metrics = controller.metrics(device)
                 except (ClientError, RMLinkError, urllib.error.URLError) as error:
                     message = str(error)
-                rssi = signal.sample(device)
+                rssi = signal.sample(device, metrics)
                 if metrics is not None:
                     metrics['rssi_dbm'] = rssi
                 need_refresh = False

@@ -18,6 +18,29 @@ from rmlink_connector.local_service import ClientError, LocalService, inspect_fi
 
 
 class TerminalClientTests(unittest.TestCase):
+    def test_busy_wifi_uses_only_the_current_stream_and_invalidates_idle_read(self):
+        controller=MagicMock()
+        reader=SignalReader(controller)
+        wifi=dict(device_id='a',connected=True,transport='wifi',owner='session')
+        metrics=dict(device_id='a',connected=True,rssi_dbm=-59)
+        reader.device_id='a'
+        reader.value,reader.observed=-90,time.monotonic()
+        with patch('rmlink_connector.controller.threading.Thread') as thread:
+            self.assertEqual(reader.sample(wifi,metrics),-59)
+            self.assertIsNone(reader.value)
+            self.assertEqual(reader.generation,1)
+            self.assertIsNone(reader.sample(wifi,{}))
+            for invalid in (True,0,1,-128,None,'-40'):
+                self.assertIsNone(reader.sample(wifi,dict(metrics,rssi_dbm=invalid)))
+            self.assertIsNone(reader.sample(wifi,dict(metrics,device_id='b')))
+            self.assertIsNone(reader.sample(wifi,dict(metrics,connected=False)))
+            self.assertIsNone(reader.sample(dict(wifi,transport='usb'),metrics))
+            self.assertIsNone(reader.sample(dict(wifi,connected=False),metrics))
+            thread.assert_not_called()
+            controller.call.assert_not_called()
+            self.assertIsNone(reader.sample(dict(wifi,owner=None),metrics))
+            thread.return_value.start.assert_called_once()
+
     def test_signal_reader_refreshes_without_blocking_and_clears_old_devices(self):
         started, release = threading.Event(), threading.Event()
         controller = MagicMock()

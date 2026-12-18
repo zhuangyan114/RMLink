@@ -46,6 +46,8 @@ $defaults += ';' + $tosDefaults.Replace('\', '/')
 $cachedConfig = Join-Path $build 'sdkconfig'
 if (Test-Path -LiteralPath $cachedConfig) {
     $streamConfig = [IO.File]::ReadAllText($cachedConfig)
+    $streamConfig = $streamConfig.Replace('# CONFIG_MBEDTLS_SSL_RENEGOTIATION is not set', 'CONFIG_MBEDTLS_SSL_RENEGOTIATION=y')
+    $streamConfig = [regex]::Replace($streamConfig, '(?m)^CONFIG_ESP_MAIN_TASK_STACK_SIZE=\d+', 'CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288')
     $streamConfig = $streamConfig.Replace('# CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE is not set', 'CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y')
     if ($streamConfig -notmatch '(?m)^CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y\r?$') { $streamConfig += "`nCONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`n" }
     $streamConfig = [regex]::Replace($streamConfig, '(?m)^CONFIG_RMLINK_STREAM_IP_TOS=.*\r?\n', '')
@@ -91,8 +93,16 @@ if ($WifiCore -ge 0 -and (Test-Path -LiteralPath $cachedConfig)) {
 }
 if ($ImageCachePsram -and (Test-Path -LiteralPath $cachedConfig)) {
     $configText = [IO.File]::ReadAllText($cachedConfig)
+    $configText = $configText.Replace('CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC=y', '# CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC is not set')
+    $configText = $configText.Replace('# CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC is not set', 'CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y')
     $configText = $configText.Replace('# CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP is not set', 'CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y')
     [IO.File]::WriteAllText($cachedConfig, $configText, (New-Object Text.UTF8Encoding($false)))
 }
-& (Join-Path $PSScriptRoot 'Invoke-Idf.ps1') -ProjectPath $ProjectPath -IdfArguments @('-D', 'IDF_TARGET=esp32s3', '-D', "RMLINK_DAP_PACKET_SIZE=$TcpPacketSize", '-D', "SDKCONFIG_DEFAULTS=$defaults", '-D', "SDKCONFIG=$($build.Replace('\', '/'))/sdkconfig", '-B', $build, 'build')
+$idfOptions = @('-D', 'IDF_TARGET=esp32s3', '-D', "RMLINK_DAP_PACKET_SIZE=$TcpPacketSize",
+                '-D', "SDKCONFIG_DEFAULTS=$defaults", '-D', "SDKCONFIG=$($build.Replace('\', '/'))/sdkconfig")
+# The IDF 5.1.2 Windows compiler crashes in rgb_panel_draw_bitmap on the
+# non-PSRAM build. RMLink has no LCD and does not depend on this driver.
+if (-not $ImageCachePsram) { $idfOptions += @('-D', 'EXCLUDE_COMPONENTS=esp_lcd') }
+$idfOptions += @('-B', $build, 'build')
+& (Join-Path $PSScriptRoot 'Invoke-Idf.ps1') -ProjectPath $ProjectPath -IdfArguments $idfOptions
 exit $LASTEXITCODE

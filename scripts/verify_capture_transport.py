@@ -11,6 +11,7 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'host'))
 from rmlink_connector.client import ApiClient
+from rmlink_tool import wrap_probe
 from rmlink_connector.capture_protocol import FrameDecoder,decode_record
 
 
@@ -42,9 +43,9 @@ def main():
                 assert foreign.exchange(b'\x81\x0b')==b'\x81\xff'
                 report['foreignDenied']=True
             ticket=command(11)
-            wrong=socket.create_connection((device['address'],3244),3);wrong.sendall(b'RMS1'+b'\0'*16)
+            wrong=wrap_probe(socket.create_connection((device['address'],3244),3),device['address'],device_id=args.device_id,stream=True);wrong.sendall(b'RMS1'+b'\0'*16)
             assert wrong.recv(1)==b'';wrong.close();report['badTicketDenied']=True
-            stream=socket.create_connection((device['address'],3244),3);stream.sendall(b'RMS1'+ticket)
+            stream=wrap_probe(socket.create_connection((device['address'],3244),3),device['address'],device_id=args.device_id,stream=True);stream.sendall(b'RMS1'+ticket)
             assert stream.recv(4)==b'OKAY';stream.settimeout(3)
             for sid,kind,addr in ((1,1,0x20000100),(2,2,0x20000100),(3,3,0x20000400)):
                 command(1,struct.pack('<BBBIII',sid,kind,1,1000 if sid==1 else 100000,0,0))

@@ -10,6 +10,10 @@ CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 # ordinary Wi-Fi/lwIP allocations may use PSRAM with internal fallback.
 # Non-PSRAM profiles retain the same small sample/network queue limits.
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+# A controller, a pending handshake and the stream each use a 16 KiB
+# inbound TLS record. Leave internal memory available for stacks and USB.
+# CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC is not set
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=10
 # Keep dynamic RX headroom well above both RX BA window (16) and mDNS queue (8).
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=32

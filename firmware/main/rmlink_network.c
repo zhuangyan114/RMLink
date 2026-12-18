@@ -36,6 +36,10 @@
 #include "rmlink_stream.h"
 #include "rmlink_swd_timing.h"
 #include "rmlink_ui.h"
+#include "rmlink_tls.h"
+#include "mbedtls/sha256.h"
+#include "mbedtls/platform_util.h"
+#include "esp_random.h"
 #if defined(CONFIG_MDNS_ACTION_QUEUE_LEN) && defined(CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM) && CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM > 0
 _Static_assert(CONFIG_MDNS_ACTION_QUEUE_LEN < CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM,
                "mDNS raw LwIP queue must stay smaller than the Wi-Fi dynamic RX buffer pool");
@@ -49,13 +53,13 @@ _Static_assert(CONFIG_MDNS_TASK_AFFINITY != CONFIG_RMLINK_EXECUTOR_CORE,
 #define WIFI_RECONNECT_GRACE_US 1000000LL
 ESP_EVENT_DEFINE_BASE(RMLINK_WIFI_RECOVERY_EVENT);
 
-typedef struct { uint8_t version; char ssid[33]; char password[64]; } credentials_t;
-static credentials_t s_config = { .version = 1 };
+#include "rmlink_lan.h"
+static atomic_bool configured;
 static credentials_t s_staged = { .version = 1 };
 static uint8_t s_total[2];
 static uint64_t s_received[2];
 static bool s_field_set[2];
-static portMUX_TYPE s_config_mux = portMUX_INITIALIZER_UNLOCKED;
+
 static atomic_uint s_revision;
 static atomic_bool s_up;
 static atomic_bool s_enabled = true;
@@ -185,8 +189,143 @@ bool rmlink_network_wait_for_link(void)
 }
 
 #ifndef RMLINK_NETWORK_HOST_TEST
+static lan_t lan;
+static SemaphoreHandle_t settings;
+static atomic_bool auth_failed, lease, pairing;
+static atomic_uint last_reason, inflight;
+static bool mdns_started;
+static uint8_t device_mac[6], active_hash[32];
+static int active_fd=-1;
+static bool retiring;
+
+static void lock_settings(void) { xSemaphoreTake(settings,portMAX_DELAY); }
+static void unlock_settings(void) { xSemaphoreGive(settings); }
+static int64_t now_ms(void) { return esp_timer_get_time()/1000; }
+
+static bool store_setting(const char *name,const void *data,size_t size)
+{
+    nvs_handle_t h;
+    if (nvs_open("rmlink",NVS_READWRITE,&h)!=ESP_OK) return false;
+    esp_err_t err=nvs_set_blob(h,name,data,size);
+    if (!err) err=nvs_commit(h);
+    nvs_close(h);
+    return err==ESP_OK;
+}
+
+static bool load_setting(nvs_handle_t h,const char *key,void *dst,size_t expected)
+{
+    size_t size=expected;
+    esp_err_t rc=nvs_get_blob(h,key,dst,&size);
+    return rc==ESP_ERR_NVS_NOT_FOUND || (rc==ESP_OK && size==expected);
+}
+
+static esp_err_t load_settings(void)
+{
+    settings=xSemaphoreCreateMutex();
+    if (!settings) return ESP_ERR_NO_MEM;
+    nvs_handle_t h;
+    esp_err_t rc=nvs_open("rmlink",NVS_READWRITE,&h);
+    if (rc) return rc;
+    lan.save=store_setting;
+    lan.peers.version=1;
+    size_t size=sizeof(lan.saved);
+    rc=nvs_get_blob(h,"wifi_v2",&lan.saved,&size);
+    bool migrate=rc==ESP_ERR_NVS_NOT_FOUND;
+    if (migrate) {
+        lan.saved.version=2;
+        size=sizeof(credentials_t);
+        rc=nvs_get_blob(h,"wifi",&lan.saved.items[0],&size);
+        if (!rc && size==sizeof(credentials_t)) lan.saved.count=1;
+        else if (rc!=ESP_ERR_NVS_NOT_FOUND) rc=ESP_FAIL;
+        else rc=ESP_OK;
+    } else if (size!=sizeof(lan.saved)) rc=ESP_FAIL;
+    bool valid=!rc && load_setting(h,"alias",&lan.alias,sizeof(lan.alias)) &&
+        load_setting(h,"peers",&lan.peers,sizeof(lan.peers)) && lan_valid(&lan);
+    nvs_close(h);
+    if (!valid || (migrate && lan.saved.count && !store_setting("wifi_v2",&lan.saved,sizeof(lan.saved))))
+        return ESP_FAIL;
+    lan_reset(&lan);
+    configured=lan.saved.count!=0;
+    esp_efuse_mac_get_default(device_mac);
+    return ESP_OK;
+}
+
+static bool target_busy(void)
+{
+#if CONFIG_DEBUG_PROBE_IFACE_SWD
+    return rmlink_busy_flags()!=0;
+#else
+    return false;
+#endif
+}
+
+static void publish(void)
+{
+    static char id[13];
+    static const char *last;
+    static int64_t next;
+    static unsigned generation;
+    if (!mdns_started || now_ms()<next) return;
+    next=now_ms()+1000;
+    const char *state=target_busy() || lease ? "busy" : pairing ? "pairing" :
+        s_tcp_client_connected ? "connected" : "idle";
+    lock_settings();
+    if (!lan.dirty && last==state && generation==s_network_generation) {
+        unlock_settings();
+        return;
+    }
+    lan_alias_t alias=lan.alias;
+    lan.dirty=false;
+    unlock_settings();
+    for (int i=0;i<6;++i) snprintf(id+i*2,3,"%02x",device_mac[i]);
+    char version[20];
+    snprintf(version,sizeof(version),"%d.%d.%d",RMLINK_VERSION_MAJOR,RMLINK_VERSION_MINOR,RMLINK_VERSION_PATCH);
+    mdns_txt_item_t txt[]={{"id",id},{"alias",alias.text},{"fw",version},{"proto","2"},{"auth","1"},{"state",state}};
+    if (mdns_service_txt_set("_rmlink","_tcp",txt,6)==ESP_OK) {
+        last=state;
+        generation=s_network_generation;
+    } else last=NULL;
+}
+
+static size_t settings_command(uint8_t transport,const uint8_t *r,size_t len,uint8_t *out,bool busy)
+{
+    if (!settings || !s_manager) {out[2]=2;return 3;}
+    bool usb=transport==RMLINK_USB;
+    lock_settings();
+    busy=busy || pairing || lease;
+    size_t size=3;
+    if (r[1]==0x19) {
+        if (!usb) out[2]=2;
+        else if (len==2 || len==34) {
+            out[2]=len==2 ? 0 : busy ? 3 : lan_register(&lan,r+2);
+            if (!out[2]) { memcpy(out+3,rm_tls_fingerprint(),32); size=35; }
+        }
+    } else if (r[1]==0x1b) {
+        if (!usb && len==3 && r[2]<=1 && !retiring && !pairing && !lan.trial_deadline) {
+            lease=r[2];
+            out[2]=0;
+        } else out[2]=3;
+    } else {
+        lan.reason=last_reason;
+        unsigned rev=lan.revision;
+        size=lan_command(&lan,usb,busy,rmlink_network_is_connected(),now_ms(),r,len,out);
+        if (rev!=lan.revision) {
+            wifi_disable_cancel();
+            s_enabled=true;
+            xTaskNotifyGive(s_manager);
+        }
+    }
+    unlock_settings();
+    return size;
+}
+
 void rmlink_vendor_transport_closed(uint8_t transport)
 {
+    if (settings) {
+        lock_settings();
+        memset(&lan.stage[transport==RMLINK_USB],0,sizeof(lan_staging_t));
+        unlock_settings();
+    }
     if (transport != RMLINK_USB) return;
     memset(&s_staged, 0, sizeof(s_staged)); s_staged.version = 1;
     memset(s_total, 0, sizeof(s_total)); memset(s_received, 0, sizeof(s_received));
@@ -210,6 +349,14 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_associated = false;
         atomic_store(&s_up, false);
         atomic_store(&s_connecting, false);
+#ifndef RMLINK_NETWORK_HOST_TEST
+        if (data) {
+            uint8_t reason=((wifi_event_sta_disconnected_t *)data)->reason;
+            last_reason=reason;
+            auth_failed=reason==WIFI_REASON_AUTH_FAIL || reason==WIFI_REASON_HANDSHAKE_TIMEOUT ||
+                reason==WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT;
+        }
+#endif
         if (s_reconnect_deadline && s_manager) xTaskNotifyGive(s_manager);
         ESP_LOGI("rmlink_wifi", "Disconnected; USB and target executor remain active");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
@@ -254,78 +401,61 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 #ifndef RMLINK_NETWORK_HOST_TEST
 static void connection_task(void *arg)
 {
-    unsigned current_revision = UINT32_MAX;
-    credentials_t config;
+    unsigned enabled_rev=s_revision, applied=0;
     for (;;) {
-        unsigned revision = atomic_load(&s_revision);
-        if (revision != current_revision) {
-            portENTER_CRITICAL(&s_config_mux);
-            config = s_config;
-            portEXIT_CRITICAL(&s_config_mux);
-            current_revision = revision;
-            /* An explicit credential change always relinquishes the old network. */
-            atomic_store(&s_tcp_network_live, false);
-            atomic_fetch_add(&s_network_generation, 1);
-            atomic_store(&s_up, false);
-            esp_wifi_disconnect();
-            atomic_store(&s_connecting, false);
-            if (config.ssid[0]) {
-                wifi_config_t wifi = {0};
-                memcpy(wifi.sta.ssid, config.ssid, sizeof(wifi.sta.ssid));
-                memcpy(wifi.sta.password, config.password, sizeof(wifi.sta.password));
-                wifi.sta.threshold.authmode = config.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
-                esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi);
-                if (err != ESP_OK) {
-                    ESP_LOGE("rmlink_wifi", "STA configuration failed: %s; USB remains active", esp_err_to_name(err));
-                    config.ssid[0] = 0; /* Wait for a new configuration revision. */
+        publish();
+        bool enabled=s_enabled;
+        lock_settings();
+        if (enabled_rev!=s_revision) {
+            enabled_rev=s_revision;
+            lan_reset(&lan);
+        }
+        bool grace=s_reconnect_deadline && now_ms()*1000<s_reconnect_deadline;
+        bool changed=applied!=lan.revision;
+        bool attempt=false;
+        if (enabled && !grace) {
+            bool fail=atomic_exchange(&auth_failed,false);
+            attempt=lan_tick(&lan,now_ms(),!changed && s_up,fail && !changed);
+        }
+        credentials_t config=lan.current;
+        changed=applied!=lan.revision;
+        if (changed) {
+            applied=lan.revision;
+            configured=lan.saved.count!=0;
+        }
+        bool pause=lan.retry_at>now_ms();
+        unlock_settings();
+        if (changed || !enabled) {
+            if (changed || s_up || s_connecting) {
+                s_tcp_network_live=false;
+                ++s_network_generation;
+                s_up=false;
+                s_connecting=false;
+                esp_wifi_disconnect();
+                if (enabled && config.ssid[0]) {
+                    wifi_config_t wifi={0};
+                    memcpy(wifi.sta.ssid,config.ssid,sizeof(wifi.sta.ssid));
+                    memcpy(wifi.sta.password,config.password,sizeof(wifi.sta.password));
+                    wifi.sta.threshold.authmode=config.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
+                    if (esp_wifi_set_config(WIFI_IF_STA,&wifi)!=ESP_OK) {
+                        auth_failed=true;
+                        config.ssid[0]=0;
+                    }
                 }
             }
         }
-        if (atomic_load(&s_enabled) && config.ssid[0] && !atomic_load(&s_up) && !atomic_load(&s_connecting)) {
-            atomic_store(&s_connecting, true);
-            if (esp_wifi_connect() != ESP_OK) atomic_store(&s_connecting, false);
+        if (enabled && !pause && config.ssid[0] && !s_up && !s_connecting && (attempt || changed || grace)) {
+            s_connecting=true;
+            if (esp_wifi_connect()!=ESP_OK) s_connecting=false;
         }
-        /* Bounded retry rate; callbacks never reboot the MCU or touch SWD GPIO. */
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(3000));
+        ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(200));
     }
-}
-static bool recv_exact(int fd, uint8_t *buf, size_t n)
-{
-    while (n) {
-        if (!rmlink_network_wait_for_link()) return false;
-        int got = recv(fd, buf, n, 0);
-        if (got < 0 && errno == EINTR) continue;
-        if (got <= 0 || !atomic_load(&s_tcp_network_live)) {
-            ESP_LOGW("rmlink_wifi","recv ended: result=%d errno=%d remaining=%u free_internal=%u min_internal=%u",
-                got,got<0?errno:0,(unsigned)n,
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
-                (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-            return false;
-        }
-        buf += got; n -= got;
-    }
-    return true;
-}
-static bool send_exact(int fd, const uint8_t *buf, size_t n)
-{
-    while (n) {
-        if (!rmlink_network_wait_for_link()) return false;
-        int sent = send(fd, buf, n, 0);
-        if (sent < 0 && errno == EINTR) continue;
-        if (sent <= 0 || !atomic_load(&s_tcp_network_live)) {
-            ESP_LOGW("rmlink_wifi","send ended: result=%d errno=%d remaining=%u free_internal=%u min_internal=%u",
-                sent,sent<0?errno:0,(unsigned)n,
-                (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
-                (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-            return false;
-        }
-        buf += sent; n -= sent;
-    }
-    return true;
 }
 typedef struct { size_t len; uint8_t data[RMLINK_PACKET_SIZE]; } tcp_reply_t;
 typedef struct {
     int fd;
+    rm_tls_t *tls;
+    uint32_t session;
     unsigned network_generation;
     QueueHandle_t replies;
     SemaphoreHandle_t stopped;
@@ -369,16 +499,189 @@ static void tcp_send_task(void *arg)
         uint8_t frame[RMLINK_TCP_HEADER_SIZE + RMLINK_PACKET_SIZE];
         rmlink_tcp_header_encode(frame, reply.len);
         memcpy(frame + RMLINK_TCP_HEADER_SIZE, reply.data, reply.len);
-        if (!send_exact(c->fd, frame, RMLINK_TCP_HEADER_SIZE + reply.len)) {
+        if (!rm_tls_exact(c->tls, frame, RMLINK_TCP_HEADER_SIZE + reply.len,true)) {
             ESP_LOGW("rmlink_wifi", "TCP response send failed: errno=%d", errno);
             atomic_store(&c->closing, true); shutdown(c->fd, SHUT_RDWR);
-        }
+        } else --inflight;
     }
     atomic_store(&c->closing, true);
     shutdown(c->fd, SHUT_RDWR); /* Wake RX even after a short STA down/up. */
     xSemaphoreGive(c->stopped);
     vTaskDelete(NULL);
 }
+static bool send_byte(rm_tls_t *t,uint8_t c) { return rm_tls_exact(t,&c,1,true); }
+
+/* Commit to credential, device identity, channel binding and fresh client
+ * nonce before receiving the board nonce. Neither side chooses the SAS. */
+static void pair_candidate(int fd,rm_tls_t *t,unsigned generation)
+{
+    uint8_t hello[64], nonce[32], salt[32], input[114], digest[32];
+    if (!rm_tls_exact(t,hello,sizeof(hello),false)) return;
+    lock_settings();
+    bool full=lan.peers.count>=LAN_LIMIT;
+    bool busy=lease || target_busy() || inflight || lan.trial_deadline || pairing ||
+        (lan.stage[0].used && now_ms()<lan.stage[0].expires);
+    if (!busy && !full) pairing=true;
+    unlock_settings();
+    if (busy || full) {send_byte(t,full?'F':'B');return;}
+    bool started=false, ok=false;
+    esp_fill_random(salt,32);
+    if (!send_byte(t,'N') || !rm_tls_exact(t,salt,32,true) ||
+        !rm_tls_exact(t,nonce,32,false) || !rm_tls_binding(t,input)) goto done;
+    memcpy(input+12,rm_tls_fingerprint(),32);
+    memcpy(input+44,device_mac,6);
+    memcpy(input+50,hello,32);
+    memcpy(input+82,nonce,32);
+    if (mbedtls_sha256(input,sizeof(input),digest,0) || memcmp(digest,hello+32,32)) goto done;
+    uint8_t comparison[96];
+    memcpy(comparison,digest,32);
+    memcpy(comparison+32,salt,32);
+    memcpy(comparison+64,nonce,32);
+    if (mbedtls_sha256(comparison,sizeof(comparison),digest,0)) goto done;
+    uint32_t value=digest[0]|(digest[1]<<8)|(digest[2]<<16);
+    started=rm_pair_begin(value);
+    if (!started || !send_byte(t,'W')) goto done;
+    int64_t end=now_ms()+60000;
+    while (now_ms()<end && network_current(generation) && !target_busy()) {
+        fd_set fds; FD_ZERO(&fds); FD_SET(fd,&fds);
+        struct timeval tv={.tv_usec=50000};
+        if (rm_tls_pending(t) || select(fd+1,&fds,NULL,NULL,&tv)!=0) break;
+        if (rm_pair_status()<0) break;
+        if (rm_pair_status()==2) {
+            lock_settings();
+            ok=!lease && !target_busy() && network_current(generation) && !lan_register(&lan,hello);
+            unlock_settings();
+            break;
+        }
+    }
+done:
+    if (started) rm_pair_end(ok);
+    pairing=false;
+    send_byte(t,ok?'K':'D');
+}
+
+static void control_task(void *arg)
+{
+    tcp_connection_t *c=arg;
+    uint32_t session=c->session;
+    int client=c->fd;
+    rmlink_tcp_session_open(session);
+    if (xTaskCreate(tcp_send_task,"rmlink_tcp_tx",6144,c,4,NULL)==pdPASS) {
+        s_tcp_client_connected=true;
+        while (network_current(c->network_generation) && !c->closing) {
+            lock_settings();
+            bool revoked=lan_peer(&lan,active_hash)<0;
+            bool taken=retiring;
+            unlock_settings();
+            if (taken || (revoked && !inflight)) {
+                char reason[8]="TAKE";
+                if (revoked) memcpy(reason,"LOST",4);
+                rm_tls_exact(c->tls,reason,8,true);
+                break;
+            }
+            fd_set fds; FD_ZERO(&fds); FD_SET(client,&fds);
+            struct timeval poll={.tv_usec=100000};
+            int ready=rm_tls_pending(c->tls)?1:select(client+1,&fds,NULL,NULL,&poll);
+            if (ready<0) break;
+            if (!ready) continue;
+            uint8_t header[RMLINK_TCP_HEADER_SIZE],request[RMLINK_PACKET_SIZE];
+            size_t len=0;
+            if (!rm_tls_exact(c->tls,header,sizeof(header),false) ||
+                !rmlink_tcp_header_decode(header,&len) || !rm_tls_exact(c->tls,request,len,false)) break;
+            lock_settings();
+            bool allowed=!retiring && lan_peer(&lan,active_hash)>=0 && network_current(c->network_generation);
+            if (allowed && request[0]!=7) ++inflight;
+            unlock_settings();
+            if (!allowed) continue;
+            if (rmlink_submit_tcp(session,request,len,tcp_reply,c)!=ESP_OK) break;
+        }
+        c->closing=true;
+        shutdown(client,SHUT_RDWR);
+        rmlink_transport_closed(RMLINK_TCP,session);
+        xSemaphoreTake(c->stopped,portMAX_DELAY);
+    } else rmlink_transport_closed(RMLINK_TCP,session);
+    s_tcp_client_connected=false;
+    rm_tls_free(c->tls);
+    close(client);
+    vQueueDelete(c->replies);
+    vSemaphoreDelete(c->stopped);
+    free(c);
+    lock_settings();
+    active_fd=-1;
+    retiring=false;
+    lease=false;
+    inflight=0;
+    memset(active_hash,0,sizeof(active_hash));
+    unlock_settings();
+    vTaskDelete(NULL);
+}
+
+/* The listener owns at most one candidate. Control RX/TX stay live while
+ * another PC is authenticating. Never preempt a lease or outstanding reply. */
+static bool candidate(int fd,rm_tls_t *t,unsigned generation,uint32_t session)
+{
+    uint8_t info[15+LAN_ALIAS_MAX]={'R','M','L','2'};
+    memcpy(info+4,device_mac,6);
+    info[10]=RMLINK_VERSION_MAJOR;
+    info[11]=RMLINK_VERSION_MINOR;
+    info[12]=RMLINK_VERSION_PATCH;
+    lock_settings();
+    info[13]=target_busy() || lease ? 2 : active_fd>=0;
+    info[14]=lan.alias.length;
+    memcpy(info+15,lan.alias.text,info[14]);
+    unlock_settings();
+    uint8_t op, token[32], hash[32];
+    if (!rm_tls_exact(t,info,15+info[14],true) || !rm_tls_exact(t,&op,1,false)) return false;
+    if (op=='P') {pair_candidate(fd,t,generation);return false;}
+    if ((op!='A' && op!='T') || !rm_tls_exact(t,token,32,false) ||
+        mbedtls_sha256(token,32,hash,0)) return false;
+    mbedtls_platform_zeroize(token,32);
+    lock_settings();
+    bool valid=lan_peer(&lan,hash)>=0;
+    int64_t now=now_ms();
+    bool staging=lan.stage[0].used && now<lan.stage[0].expires;
+    bool takeover=valid && !staging && op=='T' && active_fd>=0 && !lease && !inflight &&
+        !target_busy() && !lan.trial_deadline && !retiring;
+    if (takeover) retiring=true;
+    unlock_settings();
+    if (!valid) {send_byte(t,'D');return false;}
+    if (takeover) {
+        for (int i=0;i<150;++i) {
+            lock_settings();
+            bool released=active_fd<0;
+            unlock_settings();
+            if (released) break;
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }
+    lock_settings();
+    bool free_slot=active_fd<0 && network_current(generation) && lan_peer(&lan,hash)>=0;
+    if (free_slot) {
+        active_fd=fd;
+        memcpy(active_hash,hash,32);
+    }
+    unlock_settings();
+    if (!free_slot) {send_byte(t,'B');return false;}
+    tcp_connection_t *c=calloc(1,sizeof(*c));
+    if (c) {
+        c->fd=fd;
+        c->tls=t;
+        c->session=session;
+        c->network_generation=generation;
+        c->replies=xQueueCreate(8,sizeof(tcp_reply_t));
+        c->stopped=xSemaphoreCreateBinary();
+        if (c->replies && c->stopped && send_byte(t,'K') &&
+            xTaskCreate(control_task,"rmlink_control",7168,c,4,NULL)==pdPASS) return true;
+        if (c->replies) vQueueDelete(c->replies);
+        if (c->stopped) vSemaphoreDelete(c->stopped);
+        free(c);
+    }
+    lock_settings();
+    active_fd=-1;
+    unlock_settings();
+    return false;
+}
+
 static void tcp_task(void *arg)
 {
     uint32_t session = 1;
@@ -408,43 +711,11 @@ static void tcp_task(void *arg)
             setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
             int no_delay = 1;
             setsockopt(client, IPPROTO_TCP, TCP_NODELAY, &no_delay, sizeof(no_delay));
-            tcp_connection_t connection = { .fd = client, .network_generation = network_generation };
-            connection.replies = xQueueCreate(8, sizeof(tcp_reply_t));
-            connection.stopped = xSemaphoreCreateBinary();
-            if (!connection.replies || !connection.stopped ||
-                xTaskCreate(tcp_send_task, "rmlink_tcp_tx", 4096, &connection, 4, NULL) != pdPASS) {
-                if (connection.replies) vQueueDelete(connection.replies);
-                if (connection.stopped) vSemaphoreDelete(connection.stopped);
-                close(client); continue;
+            rm_tls_t *tls=rm_tls_accept(client);
+            if (!tls || !candidate(client,tls,network_generation,session)) {
+                rm_tls_free(tls);
+                close(client);
             }
-            rmlink_tcp_session_open(session);
-            atomic_store(&s_tcp_client_connected, true);
-            unsigned received_requests=0;
-            const char *end_reason="network or sender closed";
-            while (network_current(network_generation) && !atomic_load(&connection.closing)) {
-                FD_ZERO(&fds); FD_SET(client, &fds); poll = (struct timeval){ .tv_usec = 250000 };
-                int ready = select(client + 1, &fds, NULL, NULL, &poll);
-                if (ready < 0) break;
-                if (ready == 0) continue;
-                uint8_t header[RMLINK_TCP_HEADER_SIZE], request[RMLINK_PACKET_SIZE];
-                size_t len = 0;
-                if (!recv_exact(client, header, sizeof(header))) {end_reason="header read";break;}
-                if (!rmlink_tcp_header_decode(header, &len)) {end_reason="invalid header";break;}
-                if (!recv_exact(client, request, len)) {end_reason="payload read";break;}
-                if (!network_current(network_generation) || atomic_load(&connection.closing)) break;
-                if (rmlink_submit_tcp(session, request, len, tcp_reply, &connection) != ESP_OK) {end_reason="executor submit";break;}
-                received_requests++;
-            }
-            ESP_LOGI("rmlink_wifi", "TCP session end: %s, requests=%u errno=%d",end_reason,received_requests,errno);
-            atomic_store(&connection.closing, true);
-            atomic_store(&s_tcp_client_connected, false);
-            shutdown(client, SHUT_RDWR);
-            /* Invalidate/abort then drain the executor before freeing callback context. */
-            rmlink_transport_closed(RMLINK_TCP, session);
-            xSemaphoreTake(connection.stopped, portMAX_DELAY);
-            close(client);
-            vQueueDelete(connection.replies);
-            vSemaphoreDelete(connection.stopped);
         }
         close(listener); /* Network-only recovery; USB state is untouched. */
     }
@@ -454,6 +725,10 @@ size_t rmlink_vendor_command(uint8_t transport, const uint8_t *r, size_t len,
 {
     out[0] = 0x80; out[1] = len > 1 ? r[1] : 0xff; out[2] = 1;
     if (len < 2) return 3;
+#ifndef RMLINK_NETWORK_HOST_TEST
+    if (r[1]>=0x14 && r[1]<=0x1b)
+        return settings_command(transport,r,len,out,owner->session || target_busy());
+#endif
     if (r[1] == 9) { /* Stable probe identity, no target access or credentials. */
         out[2] = 0;
         esp_efuse_mac_get_default(out + 3);
@@ -543,7 +818,7 @@ size_t rmlink_vendor_command(uint8_t transport, const uint8_t *r, size_t len,
         return 3;
     }
     if (r[1] == 4) {
-        out[2] = 0; out[3] = s_config.ssid[0] != 0; out[4] = atomic_load(&s_up);
+        out[2] = 0; out[3] = atomic_load(&configured); out[4] = atomic_load(&s_up);
         int8_t rssi = 0; esp_netif_ip_info_t ip = {0};
         if (out[4]) {
             wifi_ap_record_t ap;
@@ -568,17 +843,18 @@ size_t rmlink_vendor_command(uint8_t transport, const uint8_t *r, size_t len,
         out[2] = 0;
         out[3] = 1; /* schema 1 */
         out[4] = atomic_load(&s_enabled) ? 1 : 0;
-        out[5] = s_config.ssid[0] != 0 ? 1 : 0;
+        out[5] = atomic_load(&configured) ? 1 : 0;
         out[6] = rmlink_network_is_connected() ? 1 : 0;
         out[7] = usb_mounted ? 1 : 0;
         out[8] = active_transport;
         out[9] = owner_transport;
         out[10] = busy_flags;
-        out[11] = 0x03; /* dual-link aware + Wi-Fi toggle supported */
+        out[11] = 0x3f; /* dual, toggle, alias, profiles, authentication, takeover */
         return 12;
     }
     if (r[1] == 19) { /* Set Wi-Fi enable state; allowed over USB or TCP when idle. */
         if (!s_manager) { out[2] = 2; return 3; }
+        if (lease || pairing) { out[2]=3; return 3; }
         if (len != 3 || r[2] > 1) { out[2] = 1; return 3; }
 #if CONFIG_DEBUG_PROBE_IFACE_SWD
         if (owner->session || rmlink_busy_flags()) { out[2] = 3; return 3; }
@@ -630,17 +906,14 @@ size_t rmlink_vendor_command(uint8_t transport, const uint8_t *r, size_t len,
         if (!s_field_set[0] || !s_field_set[1] || !s_total[0] || (s_total[1] && s_total[1] < 8)) return 3;
         for (unsigned field = 0; field < 2; ++field)
             if (s_received[field] != ((UINT64_C(1) << s_total[field]) - 1)) return 3;
-        nvs_handle_t nvs;
-        esp_err_t err = nvs_open("rmlink", NVS_READWRITE, &nvs);
-        if (err != ESP_OK) return 3;
-        err = nvs_set_blob(nvs, "wifi", &s_staged, sizeof(s_staged));
-        if (err == ESP_OK) err = nvs_commit(nvs);
-        nvs_close(nvs);
-        if (err != ESP_OK) return 3;
-        portENTER_CRITICAL(&s_config_mux); s_config = s_staged; portEXIT_CRITICAL(&s_config_mux);
+        if (owner->session || target_busy() || lease || pairing) {out[2]=3;return 3;}
+        lock_settings();
+        uint8_t rc=lan_configure(&lan,&s_staged);
+        unlock_settings();
+        if (rc) {out[2]=rc;return 3;}
         wifi_disable_cancel();
-        atomic_store(&s_enabled, true);
-        atomic_fetch_add(&s_revision, 1); xTaskNotifyGive(s_manager);
+        s_enabled=true;
+        xTaskNotifyGive(s_manager);
         memset(&s_staged, 0, sizeof(s_staged)); s_staged.version = 1;
         memset(s_field_set, 0, sizeof(s_field_set)); memset(s_received, 0, sizeof(s_received));
         out[2] = 0; return 3;
@@ -651,14 +924,7 @@ esp_err_t rmlink_network_init(void)
 {
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) return err; /* Don't erase an existing board's entire NVS. */
-    nvs_handle_t nvs;
-    if (nvs_open("rmlink", NVS_READONLY, &nvs) == ESP_OK) {
-        credentials_t saved; size_t size = sizeof(saved);
-        if (nvs_get_blob(nvs, "wifi", &saved, &size) == ESP_OK && size == sizeof(saved)
-            && saved.version == 1 && memchr(saved.ssid, 0, sizeof(saved.ssid))
-            && memchr(saved.password, 0, sizeof(saved.password))) s_config = saved;
-        nvs_close(nvs);
-    }
+    ESP_RETURN_ON_ERROR(load_settings(),"rmlink_wifi","settings");
     ESP_RETURN_ON_ERROR(esp_netif_init(), "rmlink_wifi", "netif init");
     ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), "rmlink_wifi", "event init");
     s_sta = esp_netif_create_default_wifi_sta();
@@ -676,13 +942,15 @@ esp_err_t rmlink_network_init(void)
     ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), "rmlink_wifi", "Wi-Fi mode");
     ESP_RETURN_ON_ERROR(esp_wifi_start(), "rmlink_wifi", "Wi-Fi start");
     esp_wifi_set_ps(WIFI_PS_NONE);
+    ESP_RETURN_ON_ERROR(rm_tls_init(),"rmlink_wifi","TLS identity");
     uint8_t mac[6]; esp_efuse_mac_get_default(mac);
     char hostname[32]; snprintf(hostname, sizeof(hostname), "rmlink-%02x%02x%02x", mac[3], mac[4], mac[5]);
     if (mdns_init() == ESP_OK) {
         mdns_hostname_set(hostname); mdns_instance_name_set(hostname);
-        mdns_service_add(NULL, "_rmlink", "_tcp", CONFIG_RMLINK_TCP_PORT, NULL, 0);
+        mdns_started=mdns_service_add(NULL, "_rmlink", "_tcp", CONFIG_RMLINK_TCP_PORT, NULL, 0)==ESP_OK;
+        publish();
     }
-    if (xTaskCreate(connection_task, "rmlink_wifi", 4096, NULL, 4, &s_manager) != pdPASS) return ESP_ERR_NO_MEM;
+    if (xTaskCreate(connection_task, "rmlink_wifi", 6144, NULL, 4, &s_manager) != pdPASS) return ESP_ERR_NO_MEM;
     /* RX must run during a busy SWD loop on the other CPU, without touching GPIO. */
     int network_core=0;
 #if !CONFIG_FREERTOS_UNICORE
@@ -691,7 +959,7 @@ esp_err_t rmlink_network_init(void)
     network_core=1-CONFIG_RMLINK_EXECUTOR_CORE;
 #endif
 #endif
-    if (xTaskCreatePinnedToCore(tcp_task, "rmlink_tcp", 6144, NULL, 4, NULL,
+    if (xTaskCreatePinnedToCore(tcp_task, "rmlink_tcp", 12288, NULL, 4, NULL,
                               network_core) != pdPASS) return ESP_ERR_NO_MEM;
     esp_err_t bench_result = rmlink_transport_bench_init();
     if (bench_result != ESP_OK) ESP_LOGW("rmlink_wifi", "Transport benchmark unavailable: %s", esp_err_to_name(bench_result));

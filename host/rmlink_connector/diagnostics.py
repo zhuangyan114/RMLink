@@ -16,6 +16,10 @@ def decode_link_status(reply):
         active_transport=transport_names.get(reply[8]),
         owner_transport=transport_names.get(reply[9]),
         busy_flags=reply[10],
+        alias_supported=bool(capabilities & 4),
+        profiles_supported=bool(capabilities & 8),
+        authentication=bool(capabilities & 16),
+        takeover_supported=bool(capabilities & 32),
         dual_link_supported=bool(capabilities & 1),
         wifi_toggle_supported=bool(capabilities & 2),
     )

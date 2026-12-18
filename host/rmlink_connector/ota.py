@@ -144,8 +144,12 @@ class FirmwareUpdates:
                     packets.append(b'\x83\x02'+struct.pack('<IH',offset,len(chunk))+chunk)
                     offset+=len(chunk)
                 try:
-                    for start in range(0,len(packets),8):
-                        batch=packets[start:start+8]
+                    # Keep USB replies below the endpoint queue limit while
+                    # flash sector erases temporarily stall the DAP executor.
+                    usb = getattr(getattr(broker, 'transport', None), 'native_usb', False)
+                    window = 4 if usb else 8
+                    for start in range(0,len(packets),window):
+                        batch=packets[start:start+window]
                         replies=await broker.submit(source,batch,'background')
                         if len(replies)!=len(batch):
                             raise FirmwareError('设备返回的升级应答数量不完整；不自动重放')

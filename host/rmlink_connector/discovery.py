@@ -1,10 +1,12 @@
 """Bounded mDNS/DNS-SD discovery, then verify the probe's full hardware MAC.
 
-Discovery is not device authentication. This prototype pairs probes explicitly
-on the user's trusted hotspot and pins their identity. It sends no Wi-Fi secrets.
+DNS-SD records are hints. Only authenticated control sessions can update a pin.
 """
 import asyncio
 import ctypes
+import ipaddress
+import re
+from . import secure
 from dataclasses import dataclass, asdict
 import os
 import socket
@@ -52,6 +54,16 @@ def parse_dns(packet):
         if cls & 0x7fff == 1 and ttl:
             value = None
             if kind == 12: value, name_end = dns_name(packet, offset)
+            elif kind == 16 and size <= 512:
+                value, pos = {}, offset
+                while pos < end:
+                    length = packet[pos]
+                    pos += 1
+                    if pos + length > end: raise ValueError('DNS TXT bounds')
+                    key, sep, payload = packet[pos:pos+length].partition(b'=')
+                    pos += length
+                    if sep and key in (b'id', b'alias', b'fw', b'auth', b'proto', b'state'):
+                        value.setdefault(key, payload)
             elif kind == 33:
                 if size < 7: raise ValueError('DNS SRV bounds')
                 _, _, port = struct.unpack_from('>HHH', packet, offset)
@@ -79,7 +91,51 @@ class Device:
     address: str
     port: int
     firmware: str
+    advertised_alias: str = ''
+    availability: str = ''
     def as_dict(self): return asdict(self)
+    def identity(self):
+        return {k: getattr(self, k) for k in ('device_id','hostname','address','port','firmware')}
+
+
+def local_address(value):
+    ip = ipaddress.IPv4Address(value)
+    if not (ip.is_private or ip in ipaddress.ip_network('100.64.0.0/10')) or (
+            ip.is_multicast or ip.is_reserved or ip.is_unspecified or ip.is_loopback or int(ip) >> 24 == 0):
+        raise ValueError('请提供有效局域网 IPv4 地址')
+    return str(ip)
+
+
+async def by_address(value, credentials=None):
+    ip = local_address(value)
+    reader, writer, _ = await secure.open_tls(ip, 3241)
+    try:
+        info = await secure.hello(reader)
+        credential = (credentials or {}).get(info['device_id'])
+        if credential:
+            secure.check_pin(writer.get_extra_info('ssl_object'), credential['pin'])
+        writer.write(b'I')
+        await writer.drain()
+        return Device(hostname='rmlink-' + info['device_id'][-6:] + '.local', address=ip, port=3241, **info)
+    finally:
+        await secure.close(writer)
+
+
+def txt_device(txt, host, address, port):
+    if not txt or txt.get(b'proto') != b'2' or txt.get(b'auth') != b'1':
+        return None
+    try:
+        key = txt[b'id'].decode('ascii').lower()
+        version = txt[b'fw'].decode('ascii')
+        state = txt.get(b'state', b'').decode('ascii')
+        if not re.fullmatch('[0-9a-f]{12}', key) or not host.startswith('rmlink-' + key[-6:]):
+            return None
+        if not re.fullmatch(r'[0-9]{1,3}(?:[.][0-9]{1,3}){2}', version) or not secure.modern(version):
+            return None
+        return Device(key, host, local_address(address), port, version, secure.public_alias(txt.get(b'alias', b'')),
+                      state if state in ('idle','connected','busy','pairing') else '')
+    except (ValueError, KeyError):
+        return None
 
 
 async def verify_probe(hostname, address, port):
@@ -138,8 +194,8 @@ async def discover(seconds=1.5, existing=None):
     loop = asyncio.get_running_loop()
     addresses = set()
     try:
-        resolved = await loop.getaddrinfo(socket.gethostname(), 0,
-            family=socket.AF_INET, type=socket.SOCK_DGRAM)
+        resolved = await asyncio.wait_for(loop.getaddrinfo(socket.gethostname(), 0,
+            family=socket.AF_INET, type=socket.SOCK_DGRAM), 0.35)
         addresses.update(item[4][0] for item in resolved)
     except OSError:
         pass
@@ -223,16 +279,24 @@ async def discover(seconds=1.5, existing=None):
         for transport in transports:
             transport.close()
     instances = {value for name, kind, value, _ in records if kind == 12 and name == SERVICE}
-    candidates = {}
+    candidates, advertised = {}, {}
     for name, kind, value, sender in records:
         if kind != 33 or name not in instances: continue
         hostname, port = value
         if not hostname.startswith('rmlink-') or not hostname.endswith('.local') or not 1024 <= port <= 65535: continue
-        address = next((ip for n, k, ip, _ in records if k == 1 and n == hostname), sender)
-        candidates[(hostname, address, port)] = None
+        try:
+            address = local_address(sender)
+        except ValueError:
+            continue
+        txt = next((v for n,k,v,src in reversed(records) if src == sender and n == name and k == 16), {})
+        dev = txt_device(txt, hostname, address, port)
+        if dev:
+            advertised[dev.device_id] = dev
+        elif not txt and len(candidates) < 16:
+            candidates[(hostname, address, port)] = None
     # Limit parallel verification and total externally supplied candidates.
     known = existing or {}
     results = [known[(addr, port)] for host, addr, port in candidates if (addr, port) in known]
     results.extend(await asyncio.gather(*(verify_probe(*c) for c in list(candidates)[:16]
                    if (c[1], c[2]) not in known), return_exceptions=True))
-    return {device.device_id: device for device in results if isinstance(device, Device)}
+    return {device.device_id: device for device in results if isinstance(device, Device)} | advertised

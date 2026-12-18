@@ -62,14 +62,24 @@ class CompactFrameDecoder:
     RMS3 additionally restores lossless XOR/zero runs. Every sample retains its original payload,
     absolute sequence/timestamp and CRC, including gaps and partial flags.
     """
-    def __init__(self,delta=False): self.pending=bytearray();self.delta=delta
+    def __init__(self,delta=False,*,on_rssi=None):
+        self.pending=bytearray()
+        self.delta=delta
+        self.on_rssi=on_rssi
 
     def feed(self,data):
         output=[]
         while data:
             take=min(len(data),4116-len(self.pending))
             self.pending.extend(data[:take]);data=data[take:]
-            while len(self.pending)>=COMPACT_HEADER.size:
+            while len(self.pending)>=5:
+                # Only negotiated RMW3/RMW4 streams can carry these between groups.
+                if self.pending.startswith(b'RMR1'):
+                    if self.on_rssi is None:raise ValueError('Unexpected stream RSSI record')
+                    self.on_rssi(struct.unpack_from('<b',self.pending,4)[0])
+                    del self.pending[:5]
+                    continue
+                if len(self.pending)<COMPACT_HEADER.size:break
                 magic,kind,sid,count,capture,revision,size=COMPACT_HEADER.unpack_from(self.pending)
                 is_delta=magic==b'RMC3' and self.delta
                 if (magic!=b'RMC2' and not is_delta) or kind not in (1,2,3) or not 1<=sid<=4 or not 1<=count<=73 or not (9 if is_delta else 28)*count<=size<=4096:

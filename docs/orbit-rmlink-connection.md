@@ -1,6 +1,6 @@
 # Orbit 的 RMLink 专用连接
 
-当前入口在 `artifacts/worktrees/orbit-rmlink` 开发工作树中；需从该工作树构建、启动扩展开发宿主。Orbit 主仓库和已安装扩展不随此处文件自动更新。
+0.4.0 起，先在 RMLink 客户端完成[局域网配对](lan-040.md)。Orbit 继续通过本机连接服务工作，无需在 launch.json 填路由器地址或密码。
 
 ## 调试配置
 
@@ -31,7 +31,7 @@ F5 经同一个服务会话执行连接、缓存上传、板端擦写和完整�
 ## 常见失败
 
 - `TargetBusy`：目标被其他调试会话占用。结束原会话后重试；不会为了连接新客户端而抢占、复位或断开原客户端。
-- `DeviceNotFound` / `Device offline`：确认连接服务已启动、电脑 2.4 GHz 热点已开、RMLink 已配对并上线。刚重启服务需要先完成设备连接。
+- `DeviceNotFound` / `Device offline`：确认连接服务已启动、电脑与探针位于互通的局域网、RMLink 已配对并上线。刚重启服务需要先完成设备连接。
 - `AmbiguousDevice`：填入具体的 `rmlinkDeviceId`。
 - 旧提示 `Target command 11 failed: 11ff`：发生在 SWD 时钟设置阶段，尚未烧录。新版将服务内的会话占用报告为 `TargetBusy`；原始标准 DAP 客户端继续遵循标准拒绝格式。
 

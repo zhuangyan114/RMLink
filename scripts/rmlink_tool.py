@@ -1,5 +1,6 @@
 """RMLink development protocol tool. Passwords are prompted locally, never printed."""
 import argparse
+import os
 import getpass
 import json
 import socket
@@ -11,11 +12,53 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'host'))
 from rmlink_protocol import packet_size_from_info
 
 
+def wrap_probe(sock, host, *, device_id=None, stream=False):
+    """Use the Connector pin and current user's DPAPI credential for 0.4 probes."""
+    from rmlink_connector import secure
+    from rmlink_connector.state import default_directory
+    if host in ('127.0.0.1','localhost','::1') and not device_id:
+        return sock
+    path=Path(os.environ.get('RMLINK_STATE_DIR') or default_directory())/'connector.json'
+    key=device_id or os.environ.get('RMLINK_DEVICE_ID')
+    try:
+        state=json.loads(path.read_text(encoding='utf8')) if path.exists() else {}
+        if not key:
+            matches=[k for k,d in state.get('paired',{}).items() if host in (d.get('address'),d.get('hostname'))]
+            if len(matches)>1: raise ConnectionError('Specify RMLINK_DEVICE_ID to select the probe')
+            key=matches[0] if matches else None
+        credential=state.get('credentials',{}).get(key)
+        if not credential:
+            if secure.modern(state.get('paired',{}).get(key,{}).get('firmware')):
+                raise ConnectionError('Pair the probe before testing')
+            return sock
+        sock=secure.context().wrap_socket(sock)
+        secure.check_pin(sock,credential['pin'])
+        if not stream:
+            def read(n):
+                data=bytearray()
+                while len(data)<n:
+                    chunk=sock.recv(n-len(data))
+                    if not chunk: raise ConnectionError('Secure probe disconnected')
+                    data.extend(chunk)
+                return data
+            header=read(15)
+            if header[:10]!=b'RML2'+bytes.fromhex(key) or header[14]>128:
+                raise ConnectionError('RMLink identity mismatch')
+            read(header[14])
+            sock.sendall(b'A'+secure.secret(key,credential))
+            if read(1)!=b'K': raise ConnectionError('Access denied or probe busy')
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
 class TcpClient:
     def __init__(self, host, port, *, negotiate=True):
         self.packet_size = 64
         self.sock = socket.create_connection((host, port), timeout=3)
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock=wrap_probe(self.sock,host)
         if negotiate:
             try: self.packet_size = packet_size_from_info(self.exchange(b'\x00\xff'))
             except BaseException:

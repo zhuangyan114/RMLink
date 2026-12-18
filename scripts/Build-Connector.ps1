@@ -1,4 +1,7 @@
-param([string]$Python = 'D:\ESP32\ESP32idf\Espressif\python_env\idf5.1_py3.11_env\Scripts\python.exe')
+param(
+    [string]$Python = 'D:\ESP32\ESP32idf\Espressif\python_env\idf5.1_py3.11_env\Scripts\python.exe',
+    [ValidatePattern('^[A-Za-z0-9-]{1,40}$')][string]$BuildTag
+)
 $ErrorActionPreference = 'Stop'
 if (-not (Test-Path -LiteralPath $Python)) {
     $foundPython = Get-Command 'python' -ErrorAction SilentlyContinue
@@ -8,6 +11,7 @@ if (-not (Test-Path -LiteralPath $Python)) {
 $root = Split-Path $PSScriptRoot -Parent
 $venv = Join-Path $root 'artifacts\tools\connector-build-venv'
 $build = Join-Path $root 'artifacts\build\connector'
+if ($BuildTag) { $build += '-' + $BuildTag }
 $pythonExe = Join-Path $venv 'Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $pythonExe)) {
     & $Python -m venv $venv

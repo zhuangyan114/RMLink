@@ -9,6 +9,7 @@ from .usb_capture import UsbCaptureReader
 from .recording import Recording
 from .tcp_options import configure_probe_tcp
 from .stream_diagnostics import CaptureStreamDiagnostics
+from .telemetry import RSSI_TTL, valid_rssi
 from .target_pack import resolve_target,contains
 
 
@@ -71,6 +72,16 @@ class Subscriptions:
         self.timeline_active=False;self.timeline_progress=time.monotonic()
         self.timeline_ready_at=self.timeline_progress+5.0
         self.realtime_stream=False
+        self.radio_stream=False
+        self._radio_sample=None
+
+    def _observe_rssi(self,dbm):
+        self._radio_sample=(time.monotonic(),valid_rssi(dbm))
+
+    def stream_rssi(self):
+        if self.error or self._radio_sample is None:return None
+        received,dbm=self._radio_sample
+        return dbm if time.monotonic()-received<=RSSI_TTL else None
 
     def accept_frames(self,frames):
         progress=False
@@ -125,7 +136,8 @@ class Subscriptions:
         result=await recording.start();self.recording=recording;return result
 
     async def _stream(self):
-        decoder=CompactFrameDecoder(delta=self.delta_stream) if self.compact_stream else FrameDecoder()
+        on_rssi=self._observe_rssi if self.radio_stream else None
+        decoder=CompactFrameDecoder(delta=self.delta_stream,on_rssi=on_rssi) if self.compact_stream else FrameDecoder()
         diagnostics=self.stream_diagnostics=CaptureStreamDiagnostics(getattr(self.target.broker,'device_id','unknown'))
         reporter=asyncio.create_task(diagnostics.report(self)) if diagnostics.enabled else None
         watchdog=asyncio.create_task(self._watch_realtime())
@@ -138,9 +150,10 @@ class Subscriptions:
                 read_at=time.perf_counter()
                 frames=decoder.feed(data)
                 decoded_at=time.perf_counter()
-                async with self.condition:
-                    self.accept_frames(frames)
-                    self.condition.notify_all()
+                if frames:
+                    async with self.condition:
+                        self.accept_frames(frames)
+                        self.condition.notify_all()
                 diagnostics.received(len(data),frames,decoded_at-read_at,time.perf_counter()-decoded_at,len(decoder.pending))
         except asyncio.CancelledError: pass
         except Exception as exc:
@@ -148,6 +161,7 @@ class Subscriptions:
             if self.recording and self.recording.accepting:self.recording.fail('capture_stream_failed')
             async with self.condition: self.condition.notify_all()
         finally:
+            self._radio_sample=None
             watchdog.cancel();await asyncio.gather(watchdog,return_exceptions=True)
             if reporter:
                 reporter.cancel();await asyncio.gather(reporter,return_exceptions=True)
@@ -193,12 +207,20 @@ class Subscriptions:
             ticket=await self.target.vendor(11)
             if len(ticket)!=16: raise ValueError('Stream ticket size')
             host=self.target.broker.transport.host
-            self.reader,self.writer=await asyncio.wait_for(asyncio.open_connection(host,3244),3)
+            auth=getattr(self.target.broker.transport,'auth',None)
+            if auth:
+                from .secure import open_tls
+                self.reader,self.writer,_=await open_tls(host,3244,auth[1]['pin'])
+            else:
+                self.reader,self.writer=await asyncio.wait_for(asyncio.open_connection(host,3244),3)
             configure_probe_tcp(self.writer.get_extra_info('socket'))
             self.delta_stream=bool(self.target.capture_features&512)
             self.compact_stream=self.delta_stream or bool(self.target.capture_features&256)
             self.realtime_stream=fast
-            self.writer.write((b'RMS4' if fast else b'RMS3' if self.delta_stream else b'RMS2' if self.compact_stream else b'RMS1')+ticket); await self.writer.drain()
+            self.radio_stream=self.delta_stream and bool(self.target.capture_features&8192)
+            prefix=b'RMW' if self.radio_stream else b'RMS'
+            mode=b'4' if fast else b'3' if self.delta_stream else b'2' if self.compact_stream else b'1'
+            self.writer.write(prefix+mode+ticket); await self.writer.drain()
             traffic=getattr(self.target.broker.transport,'traffic',None)
             if traffic:traffic.tx_bytes+=4+len(ticket)
             if await asyncio.wait_for(self.reader.readexactly(4),3)!=b'OKAY': raise ConnectionError('Stream binding rejected')
@@ -321,6 +343,8 @@ class Subscriptions:
             self.task.cancel();await asyncio.gather(self.task,return_exceptions=True)
             self.task=None
         self.realtime_stream=False
+        self.radio_stream=False
+        self._radio_sample=None
         if self.usb_bulk_stream:
             await self.target.broker.transport.close_capture_stream()
             self.usb_bulk_stream=False

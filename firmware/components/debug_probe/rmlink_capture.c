@@ -692,6 +692,9 @@ size_t rmlink_capture_command(uint8_t transport,uint32_t session,const uint8_t *
         w32(out+8,4000000); w32(out+12,200); w32(out+16,s_record_bytes);
         w32(out+20,63|128|256|512|2048 /* shared target package selection */
             |4096 /* RMS4 realtime stream, bounded batch send */
+#if CONFIG_RMLINK_WIFI_ENABLED
+            |8192 /* RMW3/RMW4: periodic in-band Wi-Fi RSSI */
+#endif
 #ifndef RMLINK_HOST_TEST
             |64 /* RMT clock trace */
 #if RMLINK_USB_STREAM_AVAILABLE

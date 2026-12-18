@@ -2,6 +2,11 @@
 #include "rmlink_stream_codec.h"
 #include <string.h>
 
+void rmlink_stream_encode_rssi(uint8_t out[RMLINK_RSSI_SIZE], int8_t dbm) {
+    memcpy(out, "RMR1", 4);
+    out[4] = dbm >= -127 && dbm < 0 ? (uint8_t)dbm : 0;
+}
+
 static uint32_t get32(const uint8_t *p) {
     return (uint32_t)p[0]|(uint32_t)p[1]<<8|(uint32_t)p[2]<<16|(uint32_t)p[3]<<24;
 }

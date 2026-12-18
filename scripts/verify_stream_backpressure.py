@@ -17,6 +17,7 @@ import time
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'host'))
 from rmlink_connector.client import ApiClient
+from rmlink_tool import wrap_probe
 from rmlink_connector.capture_protocol import FrameDecoder,decode_record
 from rmlink_swd import SwdSession
 from verify_subscription_soak import Measurements
@@ -63,6 +64,7 @@ def main():
                 stream=socket.socket(socket.AF_INET,socket.SOCK_STREAM)
                 stream.setsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF,8192)
                 stream.settimeout(3);stream.connect((device['address'],3244))
+                stream=wrap_probe(stream,device['address'],device_id=args.device_id,stream=True)
                 report['receiveBufferBytes']=stream.getsockopt(socket.SOL_SOCKET,socket.SO_RCVBUF)
                 stream.sendall(b'RMS1'+ticket)
                 hello=bytearray()

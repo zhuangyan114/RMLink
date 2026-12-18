@@ -4,9 +4,10 @@
 
 ## 功能特点
 
-- **有线与无线双模**：原生 USB 口走标准 CMSIS-DAP 与独立 Bulk 连续采样；无线连入电脑 2.4 GHz 热点后，可通过 TCP 进行高速调试和采样。
+- **有线与无线双模**：原生 USB 口走标准 CMSIS-DAP 与独立 Bulk 连续采样；无线可接入 2.4 GHz 路由器或电脑热点，电脑可以用网线或 Wi-Fi 接入同一局域网，支持最多 8 组 Wi-Fi 优先级保存与切网试连回滚。
+- **局域网安全连接与多机授权**：0.4.0 起无线控制（3241）与采集流（3244）均走 TLS 1.2 + 每板唯一 P-256 证书校验与电脑凭据授权，支持十色灯序按键配对、板端设备别名、最多 8 台电脑登记管理、空闲手动接管及 `rmlink openocd` 本机独占代理。
 - **免额外内核驱动**：有线直接使用 Windows 自带 WinUSB，无线走 TCP 端口，不再依赖虚拟 USB 内核驱动，也不需要改动系统安全启动或测试模式。
-- **板端订阅与缓存烧录**：支持板端定时读取变量和指针链，以及先整包上传到 ESP32 再由探针自主擦写校验的快速烧录。
+- **板端订阅与缓存烧录**：支持板端定时读取变量和指针链、调试采样期间带内无线信号强度（RSSI）上报，以及先整包上传到 ESP32 再由探针自主擦写校验的快速烧录。
 - **支持芯片**：内置算法包覆盖 `STM32F103C8`、`STM32F407VE`、`STM32F407IG`、`STM32H723VG`（其他标准调试可通过 OpenOCD TCP 使用）。
 - **OTA 在线升级**：支持从 GitHub Release 或本地 `.bin` 文件直接通过 USB / Wi-Fi 升级探针固件，带双分区和启动失败回滚保护。
 
@@ -14,7 +15,7 @@
 
 ### 1. 安装客户端
 
-到 [GitHub Releases](https://github.com/zhuangyan114/RMLink/releases/latest) 下载最新的 Windows 安装包（如 `RMLink-0.3.4-windows-x64-setup-unsigned.exe`），双击安装即可。
+到 [GitHub Releases](https://github.com/zhuangyan114/RMLink/releases/latest) 下载最新的 Windows 安装包（版本需与探针功能匹配），双击安装即可。
 
 - 默认安装到当前用户的 `%USERPROFILE%\.rmlink\app`，不需要管理员权限，也不需要预先安装 Python 或 ESP-IDF。
 - 安装包目前未做商业代码签名（文件名带 `unsigned`），下载或首次打开时 Windows SmartScreen 可能会弹窗提示，确认放行即可。
@@ -42,7 +43,7 @@
 板上其他接口：
 - **原生 USB 口**（GPIO19 / GPIO20）：日常有线调试、初次 USB 配网与高速 USB 采集请插这个口。
 - **串口下载口**（CH343）：用于查看底层串口日志或救砖烧录 bootloader。
-- **按键与状态灯**：WS2812 状态灯接 GPIO1，用户按键接 GPIO2（未连上时按住 2 秒进入模式切换，短按在 Wi-Fi 与 USB 间切换）。
+- **按键与状态灯**：WS2812 状态灯接 GPIO1，用户按键接 GPIO2（平时长按两秒开关 Wi-Fi，等待配对时核对灯序并短按确认）。
 - *注：早期 ESP32-S3 普通开发板测试配置使用 GPIO4（SWDIO）、GPIO5（SWCLK）、GPIO6（NRST）。*
 
 ### 3. 配对与 Wi-Fi 配网
@@ -55,9 +56,12 @@ rmlink
 
 控制台支持键盘方向键、Enter 以及鼠标点击/滚轮操作。首次使用建议先插上原生 USB 线：
 
-1. 在控制台进入 **设备管理**，选中扫描到的设备完成配对；也可以设为默认设备或起个别名。
-2. 在电脑设置中开启 **2.4 GHz 移动热点**，进入控制台 **Wi-Fi 配置**，输入热点名称和密码下发给 RMLink（如果热点已开且只想从命令行配网，可直接运行 `rmlink wifi configure --ssid "你的热点名称"`）。
-3. 配网成功后拔掉 USB 线，RMLink 上电会自动连入热点并出现在设备列表里。
+1. 在 **设备管理** 中选中 USB 探针并配对。0.4.0 会将电脑授权和设备别名保存到探针 Flash。
+2. 在 **Wi-Fi 网络管理** 中添加并连接 2.4 GHz 路由器或热点，也可运行 `rmlink wifi configure --ssid "网络名称"` 并按提示输入密码。确认探针获取 IP 后即可独立供电。
+3. 另一台电脑用网线或 Wi-Fi 接入同一局域网，运行 `rmlink devices`。首次无线配对时，核对十个灯光颜色后短按确认，长按拒绝。
+4. 设备未出现时，可用 `rmlink devices --ip 192.168.1.101` 指定实际地址。请确认路由器允许设备间互访。
+
+详见[局域网、多网络、设备别名与授权](docs/lan-040.md)。0.4.0 之前的设备仍支持旧版无线协议，升级到安全固件后须重新登记电脑。
 
 ### 4. 开始调试
 
@@ -85,10 +89,10 @@ rmlink
 
 #### 搭配标准 OpenOCD（无线 TCP）使用
 
-RMLink 同一时间只允许一个工具控制目标 MCU。如果要改用标准 OpenOCD 通过 Wi-Fi 调试，先释放连接服务的占用：
+0.4.0 起，先结束正在使用目标的调试会话，再用本机代理连接已授权的设备。
 
 ```powershell
-rmlink disconnect
+rmlink openocd --device <设备编号>
 ```
 
 在 OpenOCD 配置中指定 TCP 后端和板端默认端口 **3241**（注意需使用包含 `cmsis-dap backend tcp` 的较新 OpenOCD 构建）：
@@ -96,24 +100,29 @@ rmlink disconnect
 ```tcl
 adapter driver cmsis-dap
 cmsis-dap backend tcp
-cmsis-dap tcp host rmlink-xxxxxx.local
+cmsis-dap tcp host 127.0.0.1
 cmsis-dap tcp port 3241
 ```
 
-调试结束后，执行 `rmlink connect` 即可把设备交回后台服务继续自动重连。
+OpenOCD 断开后，代理自动释放设备。
 
 ## 常用 CLI 命令
 
 除了交互式界面，`rmlink` 也提供纯命令行子命令（均支持 `--json`）：
 
 ```powershell
-rmlink devices                          # 查看已发现与已配对设备
-rmlink pair <设备ID>                    # 配对设备
-rmlink wifi configure --ssid "热点名"   # 通过 USB 下发 Wi-Fi 账号密码
+rmlink devices                          # 查看已发现与已配对设备（可加 --ip 指定局域网地址）
+rmlink pair <设备ID>                    # 配对设备（USB 直接授权；无线核对十色灯序短按确认）
+rmlink wifi configure --ssid "网络名称" # 首次配网通过 USB，之后可无线管理
+rmlink wifi list                        # 查看已保存网络和优先级
+rmlink peers list                       # 查看当前设备已授权电脑列表
+rmlink connect --takeover               # 手动接管空闲探针
 rmlink connect --transport wifi         # 恢复连接并切到 Wi-Fi 优先
-rmlink disconnect                       # 断开服务占用（供 OpenOCD TCP 直接接入）
+rmlink disconnect                       # 断开服务占用（保留配对）
+rmlink openocd --device <设备ID>        # 启动本机独占 OpenOCD 代理（127.0.0.1:3241）
 rmlink firmware status                  # 查看当前固件版本与 OTA 状态
 rmlink firmware update --latest --yes   # 从 GitHub 拉取并升级最新正式固件
+rmlink update install --yes             # 从 GitHub 在线更新 Windows 客户端
 rmlink doctor                           # 诊断连接服务、网络与设备状态
 ```
 
@@ -148,6 +157,6 @@ rmlink doctor                           # 诊断连接服务、网络与设备�
 
 ### 更多开发文档
 
-- **协议与接口**：[API v1 与公开 SDK](docs/api-v1.md) · [开发协议 v1](docs/protocol-v1.md) · [统一目标算法包](docs/shared-target-package.md) · [订阅采集设计](docs/subscription-design.md)
+- **协议与接口**：[局域网与安全配对（0.4.0）](docs/lan-040.md) · [API v1 与公开 SDK](docs/api-v1.md) · [开发协议 v1](docs/protocol-v1.md) · [统一目标算法包](docs/shared-target-package.md) · [订阅采集设计](docs/subscription-design.md)
 - **运维与打包**：[终端客户端详述](docs/terminal-client.md) · [Windows 安装器构建与签名](docs/windows-installer.md) · [OTA 升级机制](docs/ota-upgrade.md)
 - **工程与记录**：[当前项目方向](docs/current-direction.md) · [RMLink V1 接线与验证](docs/rmlink-v1-bringup.md) · [修复与功能记录](docs/fix-log/README.md) · [仓库协作与参考说明](docs/git-management.md)

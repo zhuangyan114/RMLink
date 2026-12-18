@@ -1,7 +1,7 @@
 set(dependencies "tinyusb" "esp_timer" "usb" "util" "serial_handler" "debug_probe" "esp_ringbuf")
-list(APPEND dependencies esp_wifi esp_netif esp_event nvs_flash mdns)
+list(APPEND dependencies esp_wifi esp_netif esp_event nvs_flash mdns mbedtls)
 set(bridge_sources "main.c" "eub_vendord.c" "usb_phy.c" "rmlink_network.c" "rmlink_transport_bench.c" "rmlink_stream.c" "rmlink_stream_codec.c")
-list(APPEND bridge_sources "rmlink_ui.c")
+list(APPEND bridge_sources "rmlink_ui.c" "rmlink_lan.c" "rmlink_tls.c")
 if(CONFIG_RMLINK_TARGET_UART_ENABLED)
     list(APPEND bridge_sources "serial_bridge.c")
 endif()
@@ -30,6 +30,12 @@ idf_component_get_property(tusb_lib espressif__tinyusb COMPONENT_LIB)
 target_include_directories(${tusb_lib} PRIVATE public_include)
 
 idf_build_get_property(project_ver PROJECT_VER)
+if(project_ver MATCHES "^([0-9]+)[.]([0-9]+)[.]([0-9]+)$")
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE
+        RMLINK_VERSION_MAJOR=${CMAKE_MATCH_1}
+        RMLINK_VERSION_MINOR=${CMAKE_MATCH_2}
+        RMLINK_VERSION_PATCH=${CMAKE_MATCH_3})
+endif()
 if(project_ver)
     message(STATUS "Project version: '${project_ver}'")
     # Once a git tag is created, PROJECT_VER will look like v1.2-4-g567890a, assuming

@@ -17,6 +17,16 @@
 #include "rmlink_stream.h"
 #include "rmlink_stream_deadline.h"
 #include "esp_wifi.h"
+#include "rmlink_tls.h"
+
+/* Only the stream task owns this channel. */
+static rm_tls_t *stream_tls;
+static void close_stream(int fd)
+{
+    rm_tls_free(stream_tls);
+    stream_tls=NULL;
+    close(fd);
+}
 
 /* One bounded snapshot per batch; never hold this lock during IO or logging. */
 static portMUX_TYPE s_diagnostic_mux=portMUX_INITIALIZER_UNLOCKED;
@@ -139,7 +149,7 @@ static bool exact(int fd, uint8_t *p, size_t n, bool sending) {
             portEXIT_CRITICAL(&s_diagnostic_mux);
         }
         if(!link)return false;
-        int part=sending?send(fd,p,n,0):recv(fd,p,n,0);
+        int part=rm_tls_io(stream_tls,p,n,sending,false);
         int error=part<0?errno:0;
         if(sending) {
             portENTER_CRITICAL(&s_diagnostic_mux);
@@ -167,7 +177,8 @@ static bool realtime_live(void *context) {
 }
 static int realtime_write(void *context,const uint8_t *data,size_t size) {
     realtime_socket_t *socket=context;
-    int sent=send(socket->fd,data,size,MSG_DONTWAIT);
+    (void)socket;
+    int sent=rm_tls_io(stream_tls,(void *)data,size,true,true);
     int error=sent<0?errno:0;
     portENTER_CRITICAL(&s_diagnostic_mux);
     s_diag.calls++;
@@ -232,8 +243,13 @@ static void stream_task(void *unused) {
             if(setsockopt(fd,IPPROTO_IP,IP_TOS,&tos,sizeof(tos)))
                 ESP_LOGW("rmlink_stream","IP_TOS failed: errno=%d",errno);
 #endif
+            stream_tls=rm_tls_accept(fd);
+            if (!stream_tls) { close(fd); continue; }
             uint8_t hello[20]; uint32_t generation;
-            if(!exact(fd,hello,20,false) || (memcmp(hello,"RMS1",4) && memcmp(hello,"RMS2",4) && memcmp(hello,"RMS3",4) && memcmp(hello,"RMS4",4)) || !rmlink_capture_bind(hello+4,&generation)) { close(fd); continue; }
+            if(!exact(fd,hello,20,false)) { close_stream(fd); continue; }
+            bool radio=!memcmp(hello,"RMW3",4) || !memcmp(hello,"RMW4",4);
+            bool legacy=!memcmp(hello,"RMS",3) && hello[3]>='1' && hello[3]<='4';
+            if((!radio && !legacy) || !rmlink_capture_bind(hello+4,&generation)) { close_stream(fd); continue; }
             bool realtime=hello[3]=='4';
             unsigned compact=realtime?2:hello[3]-'1';
             struct sockaddr_in peer;socklen_t peer_size=sizeof(peer);
@@ -246,24 +262,27 @@ static void stream_task(void *unused) {
             uint8_t ok[4]={'O','K','A','Y'};
             if(!exact(fd,ok,4,true)) {
                 portENTER_CRITICAL(&s_diagnostic_mux);s_diag.active=false;portEXIT_CRITICAL(&s_diagnostic_mux);
-                rmlink_capture_stream_lost(generation); close(fd); continue;
+                rmlink_capture_stream_lost(generation); close_stream(fd); continue;
             }
             uint32_t batches=0,max_wake_us=0,max_send_us=0;uint64_t bytes=0,raw_bytes=0,last_warning=0;
             int64_t stream_started_us=esp_timer_get_time();
+            uint64_t next_radio_us=0;
 #if CONFIG_RMLINK_STREAM_DIAGNOSTICS
             esp_timer_start_periodic(s_diagnostic_timer,100000);
 #endif
             while(rmlink_network_is_enabled() && rmlink_capture_stream_live(generation)) {
-                uint8_t batch[4096];size_t used=rmlink_capture_take(batch,sizeof(batch),10);
+                enum { BATCH_SIZE=4096 };
+                uint8_t batch[BATCH_SIZE+RMLINK_RSSI_SIZE];
+                size_t used=rmlink_capture_take(batch,BATCH_SIZE,10);
                 /* Drain an existing backlog before delaying. Waiting another
                  * 8 ms for an already full batch caps recovery throughput and
                  * turns a transient TCP stall into continuing ring overflow. */
-                while(used && used+384<=sizeof(batch)) {
-                    size_t n=rmlink_capture_take(batch+used,sizeof(batch)-used,0);
+                while(used && used+384<=BATCH_SIZE) {
+                    size_t n=rmlink_capture_take(batch+used,BATCH_SIZE-used,0);
                     if(!n)break;
                     used+=n;
                 }
-                if(used && used+384<=sizeof(batch)) {
+                if(used && used+384<=BATCH_SIZE) {
                     /* Bound stream aggregation to 8 ms. One 96-byte TCP packet
                      * per sample otherwise consumes Wi-Fi TX buffers far
                      * faster than application bytes suggest. Control uses a
@@ -276,11 +295,24 @@ static void stream_task(void *unused) {
                     uint32_t lag=fired?(uint32_t)esp_timer_get_time()-fired:0;
                     if(lag>max_wake_us)max_wake_us=lag;
                 }
-                do {size_t n=rmlink_capture_take(batch+used,sizeof(batch)-used,0);if(!n)break;used+=n;}
-                while(used+384<=sizeof(batch));
+                /* take() consumes the record even if it would not fit. */
+                while(used+384<=BATCH_SIZE) {
+                    size_t n=rmlink_capture_take(batch+used,BATCH_SIZE-used,0);
+                    if(!n)break;
+                    used+=n;
+                }
                 raw_bytes+=used;
                 uint64_t encoding_at=esp_timer_get_time();size_t raw_size=used;
                 if(compact && used) {used=compact==2?rmlink_stream_pack_delta(batch,used):rmlink_stream_pack(batch,used);if(!used)break;}
+                /* Sample locally on the sender, outside the SWD executor and locks.
+                 * A quiet RTT channel or a paused capture still gets a radio update. */
+                if(radio && encoding_at>=next_radio_us) {
+                    wifi_ap_record_t ap;
+                    int8_t dbm=rmlink_network_is_connected() && esp_wifi_sta_get_ap_info(&ap)==ESP_OK ? ap.rssi : 0;
+                    rmlink_stream_encode_rssi(batch+used,dbm);
+                    used+=RMLINK_RSSI_SIZE;
+                    next_radio_us=encoding_at+1000000;
+                }
                 uint64_t before_send=esp_timer_get_time();
                 if(used) {
                     portENTER_CRITICAL(&s_diagnostic_mux);
@@ -323,7 +355,7 @@ static void stream_task(void *unused) {
                 (unsigned)max_wake_us,(unsigned)max_send_us,
                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT),
                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL|MALLOC_CAP_8BIT));
-            rmlink_capture_stream_lost(generation); shutdown(fd,SHUT_RDWR); close(fd);
+            rmlink_capture_stream_lost(generation); shutdown(fd,SHUT_RDWR); close_stream(fd);
         }
         close(listener);
     }
@@ -340,7 +372,7 @@ esp_err_t rmlink_stream_init(void) {
 #if !CONFIG_FREERTOS_UNICORE
     core=1-CONFIG_RMLINK_EXECUTOR_CORE;
 #endif
-    if(xTaskCreatePinnedToCore(stream_task,"rmlink_stream",8192,NULL,4,NULL,core)==pdPASS)return ESP_OK;
+    if(xTaskCreatePinnedToCore(stream_task,"rmlink_stream",14336,NULL,4,NULL,core)==pdPASS)return ESP_OK;
     esp_timer_delete(s_batch_timer);s_batch_timer=NULL;return ESP_ERR_NO_MEM;
 }
 #else

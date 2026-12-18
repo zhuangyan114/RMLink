@@ -16,6 +16,9 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # CONFIG_SPIRAM is not set
 CONFIG_RMLINK_WIFI_ENABLED=y
 CONFIG_RMLINK_TCP_PORT=3241
+# TLS device identity generation on first boot.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=12288
+CONFIG_MBEDTLS_SSL_RENEGOTIATION=y
 # Fine TCP ticks and a 300 ms initial RTO recover individual losses without
 # waiting 1.5 s or depending on a multi-second sample buffer.
 CONFIG_LWIP_TCP_TMR_INTERVAL=50

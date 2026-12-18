@@ -2,6 +2,13 @@
 import time
 import uuid
 
+RSSI_TTL = 3.0
+
+
+def valid_rssi(value):
+    # A failed AP lookup is encoded as zero by the probe.
+    return value if type(value) is int and -127 <= value < 0 else None
+
 
 class Traffic:
     def __init__(self):

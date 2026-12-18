@@ -102,7 +102,7 @@ class CaptureServiceTests(unittest.IsolatedAsyncioTestCase):
             previous_capture=self.probe.capture_ids.get(1)
             hello=await reader.readexactly(20)
             self.assertEqual(hello[4:],b'X'*16)
-            self.assertIn(hello[:4],(b'RMS1',b'RMS3',b'RMS4'))
+            self.assertIn(hello[:4],(b'RMS1',b'RMS3',b'RMS4',b'RMW3',b'RMW4'))
             self.last_hello=hello[:4]
             if self.reject_binding:
                 writer.write(b'NOPE');await writer.drain();await reader.read();return
@@ -112,9 +112,10 @@ class CaptureServiceTests(unittest.IsolatedAsyncioTestCase):
             while self.probe.capture_ids.get(1)==previous_capture:await asyncio.sleep(.001)
             data=bytearray(b''.join(record(i) for i in range(5)))
             for offset in range(0,len(data),64):struct.pack_into('<I',data,offset+8,self.probe.capture_ids[1])
-            if hello[:4] in (b'RMS3',b'RMS4'):
+            if hello[:4] in (b'RMS3',b'RMS4',b'RMW3',b'RMW4'):
                 body=b''.join(data[i+28:i+64] for i in range(0,len(data),64))
                 data=struct.pack('<4sBBHIII',b'RMC2',1,1,5,self.probe.capture_ids[1],1,len(body))+body
+            if hello[:3]==b'RMW':data=b'RMR1\xc3'+data
             for i in range(0,len(data),7):writer.write(data[i:i+7]);await writer.drain()
             await reader.read()
         finally:writer.close();await writer.wait_closed()
@@ -239,6 +240,41 @@ class CaptureServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(code,200);self.assertEqual(self.last_hello,b'RMS4')
         _,events=await self.http('POST',root+'/events',{'wait_ms':1000})
         self.assertEqual(len(events['records']),5);self.assertIsNone(events['error'])
+
+    async def test_in_band_radio_updates_passive_metrics_without_advancing_capture(self):
+        self.connector.state.data['paired']['model']={}
+        _,session=await self.http('POST','/v1/sessions',{'device_id':'model'})
+        root='/v1/sessions/'+session['session_id']
+        await self.http('POST',root+'/target',{'command':'connect'})
+        captures=self.connector.sessions[session['session_id']]['captures']
+        captures.target.capture_features|=8192|4096|512
+        code,_=await self.http('POST',root+'/subscriptions',dict(kind='memory_series',addresses=[0x20000000],realtime=True))
+        self.assertEqual(code,200)
+        self.assertEqual(self.last_hello,b'RMW4')
+        _,events=await self.http('POST',root+'/events',{'wait_ms':1000})
+        self.assertEqual(len(events['records']),5)
+        progress=captures.timeline_progress
+        before=list(self.probe.requests)
+        async def signal():
+            code,metrics=await self.http('GET','/v1/devices/model/metrics')
+            self.assertEqual(code,200)
+            return metrics['rssi_dbm']
+        self.assertEqual(await signal(),-61)
+        captures._radio_sample=(time.monotonic()-4,-61)
+        self.assertIsNone(await signal())
+        for dbm,expected in ((-49,-49),(0,None),(-57,-57)):
+            self.peers[-1].write(struct.pack('<4sb',b'RMR1',dbm))
+            await self.peers[-1].drain()
+            for _ in range(50):
+                if await signal()==expected:break
+                await asyncio.sleep(.01)
+            self.assertEqual(await signal(),expected)
+        self.assertEqual(captures.next_sequence,5)
+        self.assertEqual(captures.timeline_progress,progress)
+        self.assertEqual(self.probe.requests,before)
+        self.peers[-1].close()
+        await asyncio.wait_for(asyncio.shield(captures.task),1)
+        self.assertIsNone(await signal())
 
     async def test_rtt_frames_do_not_hide_stalled_timeline(self):
         _,session=await self.http('POST','/v1/sessions',{'device_id':'model'})

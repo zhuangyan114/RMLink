@@ -2,7 +2,7 @@
 
 本页说明 RMLink 的底层线协议：标准 CMSIS-DAP（USB / TCP `3241`）、SWD 执行约束、厂商命令 `0x80`（设备信息与 USB 配网）以及临时测速端口 `3242`。
 
-> 衍生协议各自独立成文：板端订阅与流格式见 [API v1 说明](api-v1.md)，缓存烧录 `0x82` 见 [缓存烧录协议](buffered-flash-protocol.md)，OTA 升级 `0x83` 见 [OTA 升级机制](ota-upgrade.md)。2026-10-19 起无线标准调试改走 OpenOCD TCP，已停止虚拟 USB 路线（见 [当前项目方向](current-direction.md)）。
+> 0.4.0 先完成 [TLS 与电脑授权](lan-040.md)，再交换下文 DAP 和采样帧。新增厂商命令 0x14–0x1B、发现记录及兼容性详见同页。另见[采样](api-v1.md)、[缓存烧录](buffered-flash-protocol.md)及 [OTA](ota-upgrade.md)。
 
 ## 标准 CMSIS-DAP 与传输
 
@@ -19,7 +19,7 @@ TCP 帧在原始 DAP 数据前加 8 字节头（长度字段不含头本身）�
 | 7 | 1 | 保留字段 `0` |
 | 8 | `length` | 原始 DAP 请求或响应 |
 
-TCP 接收器支持粘包与拆包；帧头非法直接关闭连接。单次部分读写的 socket 超时为 2 秒，只要收到新分片就重新计时。`DAP_TransferAbort`（`0x07`）在接收路径直接生效，不进执行队列也不回帧，被取消的传输按实际完成数返回。如果无线断连，ESP32 不会重启，旧 TCP 句柄会关闭或超时；设备端保存 Wi-Fi 参数，断开后会自动重连，mDNS 主机名为 `rmlink-<MAC后三字节>.local`（服务类型 `_rmlink._tcp.local`）。
+TCP 接收器支持粘包与拆包；帧头非法直接关闭连接。单次部分读写的 socket 超时为 5 秒，只要收到新分片就重新计时。`DAP_TransferAbort`（`0x07`）在接收路径直接生效，不进执行队列也不回帧，被取消的传输按实际完成数返回。如果无线断连，ESP32 不会重启，旧 TCP 句柄会关闭或超时；设备端保存 Wi-Fi 参数，断开后会自动重连，mDNS 主机名为 `rmlink-<MAC后三字节>.local`（服务类型 `_rmlink._tcp.local`）。
 
 ## SWD 支持范围与执行规则
 

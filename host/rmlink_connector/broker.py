@@ -28,6 +28,9 @@ def informational(p):
 
 
 def provisioning(job, packet, transport, owner):
+    if job.source == 'lan-management' and len(packet) >= 2 and packet[0] == 0x80:
+        return owner is None and 0x14 <= packet[1] <= 0x1b and (
+            getattr(transport, 'native_usb', False) or getattr(transport, 'auth', None) is not None)
     return (job.source == 'wifi-config' and owner is None and getattr(transport, 'native_usb', False)
             and len(packet) >= 2 and packet[0] == 0x80 and packet[1] in (2, 3))
 

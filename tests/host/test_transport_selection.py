@@ -139,7 +139,8 @@ class RefreshTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self,host,port): super().__init__()
             async def exchange_many(self,packets):
                 link=b'\x80\x12\x00\x01\x01\x01\x01'+bytes([1 if usb_available else 0])+b'\x02\x00\x00\x03'
-                return [link if p==b'\x80\x12' else (await super().exchange_many([p]))[0] for p in packets]
+                exchange = super().exchange_many
+                return [link if p==b'\x80\x12' else (await exchange([p]))[0] for p in packets]
         async def discover(**kwargs):return {}
         with tempfile.TemporaryDirectory() as directory:
             connector=Connector(State(directory))

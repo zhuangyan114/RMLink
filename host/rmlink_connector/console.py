@@ -20,7 +20,7 @@ WORDMARK = (
     '██      ██  ██      ██  ██████████  ██████  ██      ██  ██      ██',
 )
 COMPACT_WORDMARK = 'R M L I N K'
-MENU = ('设备管理', '连接与通道', 'Wi-Fi 与热点',
+MENU = ('设备管理', '连接与通道', 'Wi-Fi 网络管理',
         '实时监控', '固件/驱动升级', '服务与诊断')
 ESCAPE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 MOUSE_ON = '\x1b[?1000h\x1b[?1006h'
@@ -397,7 +397,7 @@ def dashboard(status, device=None, metrics=None, rates=None, selected=0, width=8
                       ('  按 1 选择设备，或直接进入功能自动选择', 'muted'), ('', None)]
         else:
             lines += [('  尚未发现设备', 'strong'),
-                      ('  请连接 USB&OTG 或开启 2.4 GHz 热点，按 1 刷新', 'muted'), ('', None)]
+                      ('  请连接 USB&OTG 或检查路由器或热点，按 1 刷新', 'muted'), ('', None)]
     traffic = (metrics or {}).get('traffic') or {}
     rates = rates or {}
     rssi = (metrics or {}).get('rssi_dbm')

@@ -54,6 +54,18 @@ def delta_oracle(frames):
 
 
 class CompactDecoderTests(unittest.TestCase):
+    def test_negotiated_radio_records_are_separate_from_frames_at_every_split(self):
+        frames=[frame(5),frame(6,kind=3,sid=3)]
+        wire=b'RMR1\xc1'+delta_oracle(frames[:1])+b'RMR1\0'+compact_oracle(frames[1:])+b'RMR1\xd8'
+        for split in range(len(wire)+1):
+            readings=[]
+            decoder=CompactFrameDecoder(delta=True,on_rssi=readings.append)
+            self.assertEqual(decoder.feed(wire[:split])+decoder.feed(wire[split:]),frames)
+            self.assertEqual(readings,[-63,0,-40])
+            self.assertFalse(decoder.pending)
+        with self.assertRaisesRegex(ValueError,'Unexpected stream RSSI'):
+            CompactFrameDecoder(delta=True).feed(wire)
+
     def test_delta_fragmentation_reset_crc_and_negotiation_boundary(self):
         frames=[frame(0xfffffffe,words=32),frame(0,words=1),frame(7,words=32),frame(99,kind=3,sid=4),frame(100,revision=8)]
         wire=delta_oracle(frames)
@@ -98,6 +110,15 @@ class ActualFirmwareCodecTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):cls.temp.cleanup()
+
+    def test_firmware_radio_byte_and_original_capture_are_preserved(self):
+        frames=[frame(i,words=1) for i in range(68)]
+        for dbm,expected in ((-127,-127),(-1,-1),(-66,-66),(-128,0),(0,0),(1,0)):
+            wire=subprocess.run([str(self.exe),'delta',str(dbm)],input=b''.join(frames),capture_output=True,check=True).stdout
+            self.assertEqual(wire,delta_oracle(frames)+struct.pack('<4sb',b'RMR1',expected))
+            readings=[]
+            self.assertEqual(CompactFrameDecoder(delta=True,on_rssi=readings.append).feed(wire),frames)
+            self.assertEqual(readings,[expected])
 
     def test_packer_byte_exact_and_decodable_with_mixed_maximal_payloads(self):
         rng=random.Random(81637)
@@ -147,7 +168,8 @@ class ActualFirmwareCodecTests(unittest.TestCase):
 
 class StreamNegotiationTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_advertised_capability_uses_rms2(self):
-        for features,magic in ((0,b'RMS1'),(128,b'RMS1'),(256,b'RMS2'),(512,b'RMS3'),(768,b'RMS3')):
+        for features,magic in ((0,b'RMS1'),(128,b'RMS1'),(256,b'RMS2'),(512,b'RMS3'),(768,b'RMS3'),
+                               (8192,b'RMS1'),(8192|256,b'RMS2'),(8192|512,b'RMW3')):
             reader=SimpleNamespace(readexactly=AsyncMock(return_value=b'OKAY'))
             writer=SimpleNamespace(write=lambda data:written.append(data),drain=AsyncMock(),get_extra_info=lambda name:'probe-socket')
             target=SimpleNamespace(capture_features=features,vendor=AsyncMock(return_value=b'x'*16),broker=SimpleNamespace(transport=SimpleNamespace(host='127.0.0.1')))

@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import time
 import sys
 
 from . import __version__
@@ -46,7 +47,14 @@ def parser():
             shared_device(item)
         return item
 
-    add(commands, 'devices', '发现设备并列出配对和连接状态')
+    devices = add(commands, 'devices', '发现设备并列出配对和连接状态')
+    devices.add_argument('--ip', help='按局域网 IPv4 地址查找')
+    add(commands, 'openocd', '在本机启动独占 OpenOCD 代理', with_device=True)
+    peers = add(commands, 'peers', '管理已授权电脑', with_device=True)
+    peer_sub = peers.add_subparsers(dest='action', required=True)
+    add(peer_sub, 'list', '查看授权', with_device=True)
+    add(peer_sub, 'revoke', '撤销指定电脑授权', with_device=True).add_argument('peer')
+    add(peer_sub, 'clear', '通过 USB 清空全部授权', with_device=True).add_argument('--yes', action='store_true', required=True)
     add(commands, 'status', '查看后台服务与设备状态')
     add(commands, 'info', '查看设备信息和健康状态', with_device=True)
     for name, help_text in (('pair', '配对设备'), ('unpair', '取消配对'), ('connect', '连接设备'),
@@ -54,6 +62,7 @@ def parser():
         item = add(commands, name, help_text, with_device=True)
         item.add_argument('device_id', nargs='?', help='设备编号（也可通过 --device 指定）')
         if name == 'connect':
+            item.add_argument('--takeover', action='store_true', help='手动接管空闲设备')
             item.add_argument('--transport', choices=('auto', 'usb', 'wifi'),
                               help='选择自动切换（USB 优先）、有线 USB 或 Wi-Fi')
 
@@ -63,7 +72,17 @@ def parser():
     add(wifi_sub, 'hotspot', '检查电脑热点状态与频段，不读取密码')
     add(wifi_sub, 'on', '开启板端 Wi-Fi', with_device=True)
     add(wifi_sub, 'off', '关闭板端 Wi-Fi', with_device=True)
-    configure = add(wifi_sub, 'configure', '通过 USB 保存 Wi-Fi 参数；密码隐藏输入', with_device=True)
+    add(wifi_sub, 'list', '查看已保存网络和当前连接', with_device=True)
+    for name in ('add','edit','priority','switch','remove'):
+        profile = add(wifi_sub, name, '管理设备已保存的 Wi-Fi 网络', with_device=True)
+        profile.add_argument('--ssid', required=True)
+        if name == 'priority':
+            profile.add_argument('--position', type=int, required=True)
+        if name in ('add','edit'):
+            group=profile.add_mutually_exclusive_group()
+            group.add_argument('--password-stdin', action='store_true')
+            group.add_argument('--open-network', action='store_true')
+    configure = add(wifi_sub, 'configure', '保存并连接 Wi-Fi；密码隐藏输入', with_device=True)
     configure.add_argument('--ssid', help='2.4 GHz 网络名称')
     passwords = configure.add_mutually_exclusive_group()
     passwords.add_argument('--password-stdin', action='store_true', help='从标准输入读取密码，不放入命令行')
@@ -125,7 +144,8 @@ def parser():
     default = add(config_sub, 'default', '设置默认设备', with_device=True)
     default.add_argument('device_id', nargs='?', help='设备编号（也可通过 --device 指定）')
     alias = add(config_sub, 'alias', '设置设备别名', with_device=True)
-    alias.add_argument('name')
+    alias.add_argument('name', nargs='?')
+    alias.add_argument('--clear', action='store_true', help='清除设备别名')
     repo = add(config_sub, 'repo', '设置默认 GitHub 固件仓库')
     repo.add_argument('repository', help='GitHub 仓库 owner/repo')
 
@@ -171,7 +191,7 @@ def _handle_status(args, controller, terminal):
 
 
 def _handle_devices(args, controller, terminal):
-    return controller.scan()
+    return controller.scan(args.ip) if args.ip else controller.scan()
 
 
 def _handle_info(args, controller, terminal):
@@ -183,7 +203,41 @@ def _handle_info(args, controller, terminal):
 def _handle_device_action(args, controller, terminal):
     if args.command == 'pair':
         controller.scan()
-    return controller.device_action(args.command, transport=getattr(args, 'transport', None))
+    if getattr(args, 'takeover', False):
+        if args.transport and args.transport!='wifi':
+            raise ClientError('接管使用 Wi-Fi 通道', 2)
+        return controller.call('POST','/v1/connect',dict(device_id=controller.select()['device_id'], takeover=True))
+    result=controller.device_action(args.command, transport=getattr(args, 'transport', None))
+    if args.command=='pair' and result.get('state')=='waiting':
+        return controller.wait_pair(result, lambda message: print(message,file=sys.stderr,flush=True))
+    return result
+
+
+def _handle_profiles(args, controller, terminal):
+    key=controller.select()['device_id']
+    path=f'/v1/devices/{key}/wifi/profiles'
+    if args.action=='list':
+        return controller.call('GET',path)
+    return controller.call('POST',path,dict(action=args.action,ssid=args.ssid,position=getattr(args,'position',None)))
+
+
+def _handle_peers(args, controller, terminal):
+    key=controller.select()['device_id']
+    path=f'/v1/devices/{key}/peers'
+    if args.action=='list':
+        return controller.call('GET',path)
+    return controller.call('POST',path,dict(action=args.action,peer=getattr(args,'peer',None)))
+
+
+def _handle_openocd(args, controller, terminal):
+    key=controller.select()['device_id']
+    result=controller.call('POST','/v1/openocd',dict(device_id=key))
+    try:
+        emit(result,args)
+        while controller.call('GET','/v1/openocd').get('active'):
+            time.sleep(0.5)
+    finally:
+        controller.call('DELETE','/v1/openocd')
 
 
 def _handle_wifi_status(args, controller, terminal):
@@ -217,6 +271,8 @@ def _handle_wifi_configure(args, controller, terminal):
         password = getpass.getpass('Wi-Fi 密码（隐藏输入） › ')
     else:
         raise ClientError('请用 --password-stdin 输入密码，或显式使用 --open-network', 2)
+    if args.action in ('add','edit'):
+        return controller.call('POST', path+'/profiles',dict(action=args.action,ssid=ssid,password=password))
     return controller.call('POST', path, dict(ssid=ssid, password=password))
 
 
@@ -307,7 +363,9 @@ def _handle_config_default(args, controller, terminal):
 
 
 def _handle_config_alias(args, controller, terminal):
-    return controller.set_alias(controller.select()['device_id'], args.name)
+    if bool(args.name)==args.clear:
+        raise ClientError('请提供设备别名或 --clear',2)
+    return controller.set_alias(controller.select()['device_id'], '' if args.clear else args.name)
 
 
 def _handle_config_repo(args, controller, terminal):
@@ -337,6 +395,10 @@ COMMANDS = {
     ('service', 'stop'): (_handle_service, False),
     ('service', 'restart'): (_handle_service, False),
     ('service', 'autostart'): (_handle_service, False),
+    ('openocd', None): (_handle_openocd, True),
+    **{('peers', name): (_handle_peers, True) for name in ('list','revoke','clear')},
+    **{('wifi', name): (_handle_profiles, True) for name in ('list','priority','switch','remove')},
+    **{('wifi', name): (_handle_wifi_configure, True) for name in ('add','edit')},
     ('devices', None): (_handle_devices, True),
     ('info', None): (_handle_info, True),
     ('pair', None): (_handle_device_action, True),

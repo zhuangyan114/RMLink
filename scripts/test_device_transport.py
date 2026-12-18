@@ -9,7 +9,7 @@ import socket
 import struct
 import time
 
-from rmlink_tool import TcpClient, status, verify
+from rmlink_tool import TcpClient, status, verify, wrap_probe
 from rmlink_usb import UsbClient
 
 
@@ -70,7 +70,7 @@ def tcp_framing(host, port, usb):
     bad_headers = [b'BAD\0\x02\0\x01\0', b'DAP\0' + (maximum + 1).to_bytes(2, 'little') + b'\x01\0',
                    b'DAP\0\x02\0\x02\0', b'DAP\0\x02\0\x01\x01']
     for header in bad_headers:
-        with socket.create_connection((host, port), timeout=3) as sock:
+        with wrap_probe(socket.create_connection((host, port), timeout=3),host) as sock:
             sock.sendall(header)
             try:
                 data = sock.recv(64)
@@ -80,7 +80,7 @@ def tcp_framing(host, port, usb):
                 raise AssertionError('Invalid TCP header was processed')
         if usb.exchange(b'\x00\xff') != usb_expected:
             raise AssertionError('Malformed TCP disrupted USB')
-    with socket.create_connection((host, port), timeout=7) as sock:
+    with wrap_probe(socket.create_connection((host, port), timeout=7),host) as sock:
         sock.sendall(golden[:5])  # Incomplete header must time out without a reboot.
         try:
             data = sock.recv(64)

@@ -1,5 +1,7 @@
 # RMLink OTA 升级机制
 
+升级至 0.4.0 时先更新电脑客户端。旧版无线升级重启后，按[按键配对说明](lan-040.md)重新授权，再核对运行中的 ELF SHA256 和启动状态。保留原有分区布局及旧 Wi-Fi 回滚记录。建议首次升级通过 USB 完成。
+
 从 0.3.0 开始，RMLink 支持直接通过原生 USB 或 Wi-Fi 给探针本身升级固件。整个过程只操作 ESP32 自己的备用 OTA 分区，不会占用 SWD 控制权，也不会触碰目标 STM32。
 
 ## 分区布局与引导回滚
@@ -10,7 +12,7 @@
 
 | 分区 | 起始地址 | 大小 | 说明 |
 | --- | ---: | ---: | --- |
-| `nvs` | `0x9000` | 24 KiB | 保存已配网的 Wi-Fi 凭据 |
+| `nvs` | `0x9000` | 24 KiB | 网络列表、别名、设备身份及电脑授权 |
 | `phy_init` | `0xf000` | 4 KiB | PHY 校准参数 |
 | `factory` | `0x10000` | 3 MiB | 出厂恢复应用 |
 | `otadata` | `0x310000` | 8 KiB | 官方双分区启动记录 |
@@ -57,7 +59,7 @@ rmlink firmware update --latest --prerelease --yes      # 下载并升级测试�
 
 从 GitHub 获取固件时，客户端遵守以下约定：
 
-- Tag 必须为 `v` + 三段版本号（如 `v0.3.4`），Release 必须包含 `rmlink-ota-manifest.json` 和清单中列出的 `.bin`。
+- Tag 必须为 `v` + 三段版本号（如 `v0.4.0`），Release 必须包含 `rmlink-ota-manifest.json` 和清单中列出的 `.bin`。
 - 正式通道请求 `/releases/latest`；测试通道需显式指定 `--prerelease`，从非草稿 Release 中取最高版本号。遇到 GitHub 公共 API 限流（403/429）时自动回退到 GitHub 官方重定向或 `releases.atom` 订阅，全程只允许 GitHub HTTPS 下载地址。
 - 生成 OTA 清单使用 `scripts/package_ota.py`：
 
@@ -81,5 +83,5 @@ OTA 复用标准 USB/TCP DAP 通道，使用厂商命令 `0x83`：
 | `5 ABORT` | 放弃本次会话，原启动分区不变 |
 | `6 MIGRATION` | 仅过渡构建支持，返回允许迁移的目标硬件指纹 |
 
-> 本机 HTTP 接口为 `GET / POST /v1/devices/{id}/firmware`，每次 `write` 最多 4096 B Base64，拆包发送且不自动重试写命令。
+> 本机 HTTP 接口为 `GET / POST /v1/devices/{id}/firmware`，每次 `write` 最多 4096 B Base64，拆包发送且不自动重试写命令（USB 通道每批上限 4 包、Wi-Fi 为 8 包，避免 Flash 擦除期间阻塞 USB 端点应答队列）。
 > 已在实机上验证过串口初次迁移、USB 与 Wi-Fi 双分区轮换升级/降级、占用保护、错配置拒绝及串口 RTS 复位回滚；真实拔电中断、外接 NRST 引脚以及其他未实测硬件配置仍需单独验收。

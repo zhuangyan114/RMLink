@@ -16,6 +16,8 @@ from . import __version__
 from .broker import Broker, PRIORITIES
 from .discovery import Device, discover
 from .state import State
+from . import secure
+from .lan import Lan, lease
 from .endpoint import API_PORT_CANDIDATES
 from .transport import TcpTransport
 from .usb_transport import UsbTransport
@@ -55,6 +57,7 @@ class Connector:
         self.board_links={}
         self.management=Management(self)
         self.link_losses={}
+        self.lan=Lan(self)
 
     def device_lock(self, key):
         lock = self._device_locks.get(key)
@@ -85,6 +88,12 @@ class Connector:
             raise ConnectionError('设备尚未获取到有效 Wi-Fi IP 地址')
         serial = saved.get('usb_serial') or self.usb_serials.get(key) or key.upper()
         transport = UsbTransport(serial) if kind == 'usb' else TcpTransport(device.address, device.port)
+        if kind == 'wifi':
+            credential = self.lan.credentials.get(key)
+            if credential:
+                transport.auth = (key, credential, key in self.lan.taking)
+            elif secure.modern(saved.get('firmware')) or secure.modern(device.firmware):
+                raise ConnectionError('设备需要安全配对，请核对灯光并按键，或插入 USB 配对')
         fresh = Broker(transport, key)
         try:
             await fresh.start()
@@ -100,7 +109,18 @@ class Connector:
             if saved.get('firmware') != device.firmware:
                 saved['firmware'] = device.firmware
                 self.state.save()
-            return fresh, decode_link_status(replies[2])
+            link = decode_link_status(replies[2])
+            if link and link.get('authentication'):
+                if kind=='wifi' and not getattr(transport, 'auth', None):
+                    raise ConnectionError('设备要求安全配对')
+                if kind=='wifi' and saved.get('address') != device.address:
+                    saved.update(address=device.address, port=device.port)
+                    self.state.save()
+                await self.lan.confirm(key, fresh)
+                if key in self.lan.credentials and not link['busy_flags']:
+                    with contextlib.suppress(ManagementError, TargetAccessError):
+                        await self.lan.sync_alias(key, saved, fresh)
+            return fresh, link
         except BaseException:
             await fresh.close()
             raise
@@ -147,6 +167,7 @@ class Connector:
             # Do not open a second physical TCP session for a connected probe.
             existing = {(d.address, d.port): d for key, d in self.devices.items()
                         if key in self.brokers and not self.brokers[key].failed
+                        and not getattr(self.brokers[key].transport, 'native_usb', False)
                         and d.address not in ('', '0.0.0.0')}
             try:
                 found = await discover(existing=existing)
@@ -154,11 +175,18 @@ class Connector:
             except Exception as exc:
                 self.scan_error = f'{type(exc).__name__}: {exc}'
                 return {}
-            self.devices.update(found)
+            self.lan.expire()
             state_dirty = False
             for key, device in found.items():
-                self.reset_backoff(key)
+                self.lan.note(key, 'mdns')
+                old = self.devices.get(key)
+                if key not in self.brokers or self.brokers[key].failed:
+                    self.devices[key] = device
+                    if not old or old.address != device.address:
+                        self.reset_backoff(key)
                 saved = self.state.data['paired'].get(key)
+                if key in self.lan.credentials or secure.modern(device.firmware) or secure.modern((saved or {}).get('firmware')):
+                    continue
                 if saved and device.address and device.address != '0.0.0.0' and saved.get('address') != device.address:
                     saved['address'] = device.address
                     state_dirty = True
@@ -177,27 +205,36 @@ class Connector:
         if saved is None:
             return
         if key not in self.devices:
-            self.devices[key] = Device(**{k: saved[k] for k in Device.__dataclass_fields__})
+            self.devices[key] = Device(**{k: saved[k] for k in Device.__dataclass_fields__ if k in saved})
         if not saved.get('auto_connect', True):
             return
         preferred = saved.get('transport', 'wifi')
         if preferred not in ('auto', 'usb', 'wifi'):
             preferred = 'auto'
         broker = self.brokers.get(key)
+        if broker and getattr(broker.transport,'ended',None):
+            broker.failed=broker.transport.ended
         if broker and not broker.failed:
+            if self.lan.proxy and self.lan.proxy.key == key: return
             idle = (not broker.owner and not broker.maintenance
                     and key not in self.switching
                     and not any(s['device_id'] == key for s in self.sessions.values()))
             if idle or key not in self.board_links:
                 is_usb = getattr(broker.transport, 'native_usb', False)
-                need_ip = is_usb and self.devices[key].address in ('', '0.0.0.0')
+                # DHCP may have replaced a previously valid hotspot address.
+                need_ip = is_usb and (idle or self.devices[key].address in ('', '0.0.0.0'))
                 cmds = [b'\x80\x09', b'\x80\x12'] + ([b'\x80\x04'] if need_ip else [])
                 try:
                     replies = await broker.submit('connection-health', cmds, 'background')
                     link = decode_link_status(replies[1])
                     if link is not None:
                         self.board_links[key] = link
-                    if need_ip and len(replies) >= 3:
+                    if (idle and link and link.get('alias_supported') and not link['busy_flags']
+                            and key in self.lan.credentials and time.monotonic()-self.lan.alias_checked.get(key,-60)>15):
+                        with contextlib.suppress(ManagementError,TargetAccessError):
+                            await self.lan.sync_alias(key,saved,broker)
+                    if (need_ip and len(replies) >= 3
+                            and replies[0] == b'\x80\x09\x00' + bytes.fromhex(key)):
                         net = replies[2]
                         if len(net) == 10 and net[:3] == b'\x80\x04\x00' and net[4]:
                             ip = '.'.join(str(b) for b in net[6:10])
@@ -245,6 +282,11 @@ class Connector:
             self.brokers.pop(key, None)
             self.board_links.pop(key, None)
             # A lost active session is terminal. Reconnection never replays writes.
+            if getattr(broker.transport,'displaced',False) and key not in self.lan.taking:
+                saved['auto_connect']=False
+                self.connection_errors[key]=broker.failed
+                self.state.save()
+                return
             broker = None
         if broker is None:
             if respect_backoff:
@@ -252,6 +294,7 @@ class Connector:
                 if state is not None and time.monotonic() < state[1]:
                     return
             candidates = ['usb', 'wifi'] if preferred == 'auto' else [preferred]
+            if key in self.lan.taking or key in self.lan.trials: candidates=['wifi']
             errors = []
             for kind in candidates:
                 try:
@@ -313,7 +356,10 @@ class Connector:
             for sid, session in list(self.sessions.items()):
                 if time.monotonic() - session['seen'] > 30:
                     await self.close_session(sid)
-            try: await asyncio.wait_for(self.stopping.wait(), 5)
+            delay=1 if self.lan.trials or any(
+                d.get('auto_connect',True) and k not in self.brokers
+                for k,d in self.state.data['paired'].items()) else 3
+            try: await asyncio.wait_for(self.stopping.wait(), delay)
             except TimeoutError: pass
 
     async def close_session(self, sid):
@@ -327,7 +373,12 @@ class Connector:
         if session.get('target'):
             with contextlib.suppress(Exception):await session['target'].cleanup()
         broker=self.brokers.get(session['device_id'])
-        if broker:await broker.release(sid)
+        if broker:
+            await broker.release(sid)
+            async with self.lan.lease_lock:
+                if not any(item['device_id']==session['device_id'] for item in self.sessions.values()):
+                    with contextlib.suppress(OSError,ValueError,TargetAccessError):
+                        await lease(broker,False)
 
     async def start(self, api_port=None):
         ports = API_PORT_CANDIDATES if api_port is None else (api_port,)
@@ -360,7 +411,13 @@ class Connector:
             devices.append(dict(
                 d.as_dict(),
                 paired=paired,
-                alias=saved.get('alias', ''),
+                alias=saved.get('alias', '') if paired else d.advertised_alias,
+                alias_source=('flash' if connected and key in self.lan.alias_checked else 'cache') if paired else 'advertisement',
+                discovery_sources=self.lan.sources(key),
+                security=('authorized' if key in self.lan.credentials else
+                          'pair_required' if secure.modern(d.firmware) else 'legacy'),
+                network_trial=key in self.lan.trials,
+                connection_error=self.connection_errors.get(key),
                 auto_connect=saved.get('auto_connect', True),
                 connected=connected,
                 packet_size=broker.packet_size if key in self.brokers else None,
@@ -375,6 +432,8 @@ class Connector:
                 'connection_errors': self.connection_errors, 'devices': devices}
 
     async def route(self, method, path, body):
+        lan_result=await self.lan.route(method,path,body)
+        if lan_result is not None: return lan_result
         if self.management.handles(path):return await self.management.route(method,path,body)
         if method=='GET' and path=='/v1/capabilities':
             return {'api_version':{'major':1,'minor':4},'default_clock_hz':4000000,
@@ -467,20 +526,23 @@ class Connector:
         if method == 'POST' and path == '/v1/pair':
             key = body.get('device_id')
             if key not in self.devices: raise ValueError('Choose a discovered device_id')
-            saved=self.state.data['paired'].setdefault(key,{})
-            saved.update(self.devices[key].as_dict())
-            if key in self.usb_serials:
-                saved['usb_serial']=self.usb_serials[key]
-            saved.setdefault('transport','auto')
-            self.state.save(); self.reset_backoff(key); await self.refresh(device_id=key, run_discover=False)
-            return {'paired': key}
+            return await self.lan.pair(key)
         if method == 'POST' and path == '/v1/sessions':
             if len(self.sessions)>=64:raise asyncio.QueueFull()
             key = body.get('device_id')
-            if key in self.switching:raise ConnectionError('Device transport is changing')
-            if key not in self.brokers or self.brokers[key].failed: raise ConnectionError('Device offline')
-            sid = 'api-' + uuid.uuid4().hex
-            self.sessions[sid] = {'device_id': key, 'seen': time.monotonic(), 'lost': False}
+            async with self.lan.lease_lock:
+                if key in self.switching or key in self.lan.trials or key in self.lan.pending: raise ConnectionError('Device transport is changing')
+                if key not in self.brokers or self.brokers[key].failed: raise ConnectionError('Device offline')
+                if self.device_lock(key).locked() and getattr(self.brokers[key].transport, 'auth', None):
+                    raise TargetAccessError('设备管理操作正在进行','TargetBusy')
+                sid = 'api-' + uuid.uuid4().hex
+                first=not any(item['device_id']==key for item in self.sessions.values())
+                self.sessions[sid] = {'device_id': key, 'seen': time.monotonic(), 'lost': False}
+                try:
+                    if first: await lease(self.brokers[key], True)
+                except BaseException:
+                    self.sessions.pop(sid,None)
+                    raise
             return {'session_id': sid, 'heartbeat_seconds': 5, 'expiry_seconds': 30,
                     'packet_size': self.brokers[key].packet_size}
         parts = path.split('/')
@@ -551,7 +613,10 @@ class Connector:
                 values = body.get('packets')
                 if not isinstance(values, list) or not 1 <= len(values) <= 8 or any(not isinstance(v, str) or len(v) > broker.packet_size*2 for v in values):
                     raise ValueError('packets must be 1..8 hex strings within negotiated capacity')
-                responses = await broker.submit(sid, [bytes.fromhex(v) for v in values], body.get('priority', 'control'))
+                packets = [bytes.fromhex(v) for v in values]
+                if any(len(p)>1 and p[0]==0x80 and p[1] in (2,3,5,8,*range(0x13,0x1c)) for p in packets):
+                    raise ValueError('Use the dedicated device management API')
+                responses = await broker.submit(sid, packets, body.get('priority','control'))
                 return {'responses': [r.hex() for r in responses]}
         if method == 'POST' and path == '/v1/shutdown':
             if self.management.firmware.uploads: raise FirmwareError('固件升级尚未完成，请先完成或取消升级')
@@ -689,6 +754,7 @@ class Connector:
 
     async def close(self):
         self.stopping.set()
+        await self.lan.close()
         if self.loop_monitor:self.loop_monitor.cancel();await asyncio.gather(self.loop_monitor,return_exceptions=True)
         if self.background: self.background.cancel(); await asyncio.gather(self.background, return_exceptions=True)
         for sid in list(self.sessions):await self.close_session(sid)

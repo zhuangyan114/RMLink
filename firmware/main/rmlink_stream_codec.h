@@ -11,3 +11,7 @@ size_t rmlink_stream_pack(uint8_t *data,size_t length);
  * payload and bounded zero-run encoding. Raw payloads remain a fallback.
  * Restoring a group reproduces every original RML1 byte, including its CRC. */
 size_t rmlink_stream_pack_delta(uint8_t *data,size_t length);
+
+/* RMW3/RMW4 only. A complete radio record sits between compact groups. */
+#define RMLINK_RSSI_SIZE 5
+void rmlink_stream_encode_rssi(uint8_t out[RMLINK_RSSI_SIZE], int8_t dbm);

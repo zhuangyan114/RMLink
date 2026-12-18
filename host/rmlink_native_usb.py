@@ -281,7 +281,8 @@ class UsbClient:
         return [self.receive() for _ in requests]
 
     def send(self, request):
-        self._send(request)
+        exact = len(request) >= 2 and request[0] == 0x80 and 0x13 <= request[1] <= 0x1b
+        self._send(request, pad=not exact)
 
     def _send(self, request, *, pad=True):
         if not 0 < len(request) <= self.packet_size: raise ValueError('DAP packet exceeds negotiated capacity')

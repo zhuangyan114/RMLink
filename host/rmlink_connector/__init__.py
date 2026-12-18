@@ -1,2 +1,2 @@
 """RMLink user-mode connection service and enhanced debugging API."""
-__version__ = '0.3.8'
+__version__ = '0.4.0'

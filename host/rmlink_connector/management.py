@@ -9,6 +9,7 @@ import time
 from rmlink_native_usb import UsbClient
 from .diagnostics import decode_link_status
 from .discovery import Device
+from .secure import modern, public_alias
 from .target import TargetAccessError
 from .ota import FirmwareUpdates
 from .firmware import FirmwareError, repository_name
@@ -55,6 +56,8 @@ class Management:
     def idle(self, key):
         c = self.connector
         broker = c.brokers.get(key)
+        if (c.lan.proxy and c.lan.proxy.key == key) or key in c.lan.trials:
+            raise TargetAccessError('设备正在切换网络或由 OpenOCD 使用', 'TargetBusy')
         if (broker and (broker.owner or broker.maintenance)) or any(s['device_id'] == key for s in c.sessions.values()):
             raise TargetAccessError('设备正在被调试会话使用，请先结束该会话', 'TargetBusy')
 
@@ -80,7 +83,18 @@ class Management:
                     if len(identity) != 9 or identity[:3] != b'\x80\x09\x00' or len(info) != 17 or info[:4] != b'\x80\x00\x00\x01':
                         continue
                     key = identity[3:].hex()
-                    found.append(dict(device_id=key, hostname='rmlink-' + key[-6:] + '.local',
+                    alias = ''
+                    if tuple(info[4:7]) >= (0,4,0):
+                        data = b''
+                        while len(data)<128:
+                            block = client.exchange(bytes([0x80,0x14,len(data)]))
+                            if len(block)<5 or block[:3]!=b'\x80\x14\0' or block[4]>128: break
+                            data += block[5:]
+                            if len(data)==block[4]:
+                                alias=public_alias(data)
+                                break
+                            if len(block)==5: break
+                    found.append(dict(device_id=key, advertised_alias=alias, hostname='rmlink-' + key[-6:] + '.local',
                                       address=network_status(network)['ip'], port=3241,
                                       firmware='.'.join(map(str, info[4:7])), usb_serial=client.serial))
             return found
@@ -119,7 +133,8 @@ class Management:
                     saved['address'] = address
                     state_dirty = True
                 row['address'] = address
-                self.connector.devices[key] = Device(**{k: row[k] for k in Device.__dataclass_fields__})
+                self.connector.lan.note(key, 'usb')
+                self.connector.devices[key] = Device(**{k: row[k] for k in Device.__dataclass_fields__ if k in row})
                 self.connector.usb_serials[key] = row['usb_serial']
                 self.connector.reset_backoff(key)
             if state_dirty:
@@ -216,10 +231,14 @@ class Management:
         broker = c.brokers.get(key)
         traffic = getattr(broker.transport, 'traffic', None) if broker else None
         subscriptions = []
-        for session in c.sessions.values():
+        rssi = None
+        for session_id, session in c.sessions.items():
             capture = session.get('captures') if session['device_id'] == key else None
             if not capture:
                 continue
+            if (broker and not broker.failed and broker.owner == session_id and not session.get('lost')
+                    and not getattr(broker.transport, 'native_usb', False)):
+                rssi = capture.stream_rssi()
             for sid, config in capture.configs.items():
                 observed = capture.observed.get(sid, {})
                 subscriptions.append(dict(subscription_id=sid, kind=config['kind'],
@@ -227,6 +246,7 @@ class Management:
                                           field_count=len(config['fields']),
                                           board_status=capture.last_status.get(sid), **observed))
         return dict(device_id=key, connected=bool(broker and not broker.failed),
+                    rssi_dbm=rssi,
                     traffic=traffic.snapshot() if traffic and not broker.failed else None,
                     subscriptions=subscriptions, link_losses=c.link_losses.get(key,0), observed_at=time.monotonic())
 
@@ -252,12 +272,45 @@ class Management:
             key = body.get('device_id')
             saved = self.saved(key)
             if path == '/v1/alias':
-                alias = body.get('alias')
-                if not isinstance(alias, str) or len(alias) > 32 or any(ord(ch) < 32 or ord(ch) == 127 for ch in alias):
-                    raise ManagementError('别名最多 32 个字符，不能包含控制字符')
-                saved['alias'] = alias.strip()
+                from .lan import checked_alias
+                alias=checked_alias(body.get('alias'))
+                if key in c.lan.credentials or modern(saved.get('firmware')):
+                    async with c.device_lock(key):
+                        return await c.lan.sync_alias(key, saved, c.lan.broker(key), alias)
+                saved['alias'] = alias
                 c.state.save()
                 return dict(device_id=key, alias=saved['alias'])
+            if path == '/v1/connect' and body.get('takeover') is True:
+                async with c.device_lock(key):
+                    self.idle(key)
+                    if key not in c.lan.credentials:
+                        raise ManagementError('请先完成安全配对')
+                    current = c.brokers.get(key)
+                    c.lan.taking.add(key)
+                    try:
+                        c.reset_backoff(key)
+                        if current and not current.failed and getattr(current.transport, 'native_usb', False):
+                            # Keep USB usable until the candidate has actually
+                            # acquired the WLAN slot and verified the identity.
+                            c.switching.add(key)
+                            await c._ensure_board_wifi_enabled(key, saved, current)
+                            fresh, link = await c._open_broker(key, saved, 'wifi')
+                            c.brokers[key] = fresh
+                            c.board_links[key] = link
+                            c.connection_errors.pop(key, None)
+                            saved.update(transport='wifi', auto_connect=True)
+                            c.state.save()
+                            await current.close()
+                        else:
+                            saved['auto_connect']=True
+                            c.state.save()
+                            await c._refresh_device_locked(key)
+                    finally:
+                        c.switching.discard(key)
+                        c.lan.taking.discard(key)
+                    if key not in c.brokers or c.brokers[key].failed:
+                        raise TargetAccessError(c.connection_errors.get(key,'无法接管设备'), 'TargetBusy')
+                    return dict(connected=True,device_id=key)
             async with c.device_lock(key):
                 self.idle(key)
                 if path == '/v1/connect':
@@ -281,6 +334,8 @@ class Management:
                         saved['auto_connect'] = False
                     else:
                         del c.state.data['paired'][key]
+                        c.lan.credentials.pop(key,None)
+                        c.lan.alias_checked.pop(key,None)
                         prefs = c.state.data.get('preferences', {})
                         if prefs.get('default_device') == key:
                             prefs.pop('default_device')
@@ -310,6 +365,8 @@ class Management:
                     if set(body) != {'enabled'}:
                         raise ManagementError('不支持的 Wi-Fi 配置参数')
                     return await self.set_wifi_enabled(key, body['enabled'])
+                if c.board_links.get(key,{}).get('profiles_supported'):
+                    return await c.lan.profiles('POST',key,dict(body,action='configure'))
                 return await self.configure_wifi(key, body)
             if method == 'GET' and action == 'wifi':
                 broker = c.brokers.get(key)

@@ -18,3 +18,8 @@ if __name__ == '__main__':
         str(ROOT / 'tests/network/network_test.c'), '-o', str(exe),
     ], check=True)
     subprocess.run([str(exe.resolve())], check=True)
+    lan = args.output / 'lan_test.exe'
+    subprocess.run([shutil.which('gcc') or 'gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',
+                    str(ROOT / 'tests/network/lan_test.c'), str(ROOT / 'firmware/main/rmlink_lan.c'),
+                    '-o', str(lan)], check=True)
+    subprocess.run([str(lan.resolve())], check=True)

@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -36,10 +37,13 @@ def verify_signature(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--iscc')
+    parser.add_argument('--connector-tag', help='Build-Connector.ps1 -BuildTag output to package')
     parser.add_argument('--output', type=Path, default=ROOT / 'artifacts/packages')
     parser.add_argument('--allow-uncommitted', action='store_true', help='Always mark this build as a preview')
     parser.add_argument('--sign-command', help='Inno SignTool command; $f is the quoted file to sign')
     args = parser.parse_args()
+    if args.connector_tag and not re.fullmatch('[A-Za-z0-9-]{1,40}', args.connector_tag):
+        parser.error('Invalid connector build tag')
     if os.name != 'nt':
         parser.error('The installer must be built and verified on Windows')
     iscc = compiler_path(args.iscc)
@@ -70,7 +74,8 @@ def main():
             shutil.copyfile(source, target)
             sources[destination] = str(source.relative_to(ROOT))
 
-        dist = ROOT / 'artifacts/build/connector/dist'
+        tag = '-' + args.connector_tag if args.connector_tag else ''
+        dist = ROOT / 'artifacts/build' / ('connector' + tag) / 'dist'
         for file in ('rmlink.exe', 'RMLinkConnector.exe', 'Hotspot.ps1'):
             add('bin/' + file, dist / file)
         internal_dir = dist / '_internal'
@@ -83,7 +88,7 @@ def main():
             raise RuntimeError('Client is stale; rebuild the connector first')
         for file in ('Manage-Installation.ps1', 'Register-Command.ps1', 'Start-Service.ps1'):
             add(file, ROOT / 'host/distribution' / file)
-        for file in ('terminal-client.md', 'current-direction.md', 'shared-target-package.md', 'windows-installer.md'):
+        for file in ('lan-040.md', 'terminal-client.md', 'current-direction.md', 'shared-target-package.md', 'windows-installer.md'):
             add('docs/' + file, ROOT / 'docs' / file)
         add('README.txt', ROOT / 'docs/windows-installer.md')
         for file in ('RMLink-LICENSE.txt', 'Python-LICENSE.txt', 'PyInstaller-COPYING.txt', 'Orbit-FlashAlgorithm-LICENSE.txt'):
