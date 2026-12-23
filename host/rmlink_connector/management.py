@@ -313,6 +313,11 @@ class Management:
                     return dict(connected=True,device_id=key)
             async with c.device_lock(key):
                 self.idle(key)
+                if path in ('/v1/disconnect', '/v1/unpair'):
+                    if key in self.firmware.uploads:
+                        raise FirmwareError('设备正在升级固件，请先完成或取消升级')
+                    if key in c.lan.pending:
+                        raise TargetAccessError('设备正在进行安全配对，请先完成或取消配对', 'TargetBusy')
                 if path == '/v1/connect':
                     saved['auto_connect'] = True
                     c.state.save()
@@ -336,6 +341,11 @@ class Management:
                         del c.state.data['paired'][key]
                         c.lan.credentials.pop(key,None)
                         c.lan.alias_checked.pop(key,None)
+                        c.connection_errors.pop(key, None)
+                        if not c.lan.sources(key):
+                            c.devices.pop(key, None)
+                            c.usb_serials.pop(key, None)
+                            c.lan.seen.pop(key, None)
                         prefs = c.state.data.get('preferences', {})
                         if prefs.get('default_device') == key:
                             prefs.pop('default_device')

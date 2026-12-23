@@ -10,7 +10,7 @@ foreach ($item in $manifest.files) {
 $target = Join-Path $env:USERPROFILE '.rmlink\app'
 Write-Output "Validated RMLink $($manifest.version); install destination: $target"
 if (-not $Install) { Write-Output 'Add -Install to copy the component; -StartAtLogon optionally registers hidden per-user startup.'; return }
-$running = Get-Process -Name RMLinkConnector,rmlink -ErrorAction SilentlyContinue | Where-Object {
+$running = Get-Process -Name rmlink,RMLinkConsole,RMLinkConnector -ErrorAction SilentlyContinue | Where-Object {
     $_.Path -and $_.Path.StartsWith($target + '\',[StringComparison]::OrdinalIgnoreCase)
 }
 if ($running) { throw 'Stop the currently installed RMLink service before upgrading it.' }

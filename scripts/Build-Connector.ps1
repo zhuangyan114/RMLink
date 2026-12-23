@@ -37,15 +37,18 @@ New-Item -ItemType Directory -Force $specDir | Out-Null
 $specPath = Join-Path $specDir 'rmlink-suite.spec'
 $hostDir = (Join-Path $root 'host').Replace('\', '\\')
 $packDir = (Join-Path $root 'artifacts\build\target-pack').Replace('\', '\\')
+$webAssetsDir = (Join-Path $root 'host\rmlink_connector\web_assets').Replace('\', '\\')
 $connectorEntry = (Join-Path $root 'host\connector_entry.py').Replace('\', '\\')
 $clientEntry = (Join-Path $root 'host\client_entry.py').Replace('\', '\\')
+$consoleEntry = (Join-Path $root 'host\console_entry.py').Replace('\', '\\')
+$iconPath = (Join-Path $root 'host\distribution\rmlink.ico').Replace('\', '\\')
 @"
 # -*- mode: python ; coding: utf-8 -*-
 a_connector = Analysis(
     ['$connectorEntry'],
     pathex=['$hostDir'],
     binaries=[],
-    datas=[('$packDir', 'rmlink_algorithms')],
+    datas=[('$packDir', 'rmlink_algorithms'), ('$webAssetsDir', 'rmlink_web_assets')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
@@ -65,6 +68,7 @@ exe_connector = EXE(
     strip=False,
     upx=False,
     console=True,
+    icon='$iconPath',
     contents_directory='_internal',
 )
 
@@ -92,6 +96,35 @@ exe_client = EXE(
     strip=False,
     upx=False,
     console=True,
+    icon='$iconPath',
+    contents_directory='_internal',
+)
+
+a_console = Analysis(
+    ['$consoleEntry'],
+    pathex=['$hostDir'],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[],
+    noarchive=False,
+)
+pyz_console = PYZ(a_console.pure)
+exe_console = EXE(
+    pyz_console,
+    a_console.scripts,
+    [],
+    exclude_binaries=True,
+    name='RMLinkConsole',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    console=False,
+    icon='$iconPath',
     contents_directory='_internal',
 )
 
@@ -102,6 +135,9 @@ coll = COLLECT(
     exe_client,
     a_client.binaries,
     a_client.datas,
+    exe_console,
+    a_console.binaries,
+    a_console.datas,
     strip=False,
     upx=False,
     name='bundle',
@@ -133,3 +169,4 @@ if (Test-Path -LiteralPath $pythonLicense) {
 }
 Get-FileHash (Join-Path $build 'dist\RMLinkConnector.exe')
 Get-FileHash (Join-Path $build 'dist\rmlink.exe')
+Get-FileHash (Join-Path $build 'dist\RMLinkConsole.exe')

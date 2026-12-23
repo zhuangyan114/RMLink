@@ -77,6 +77,53 @@ class ShutdownTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):await opening
         self.assertEqual(order,['open','abort','alternate0'])
         self.assertFalse(transport.client.streaming)
+
+    async def test_failed_stop_still_waits_for_cancelled_usb_reader_before_free(self):
+        entered, stopped, release = threading.Event(), threading.Event(), threading.Event()
+        order = []
+        class Native:
+            streaming = True
+            def read_stream(self):
+                entered.set()
+                release.wait(3)
+                order.append('read')
+                raise OSError('device removed')
+            def stop_stream(self):
+                stopped.set()
+                raise PermissionError('WinError 22')
+            def close(self):
+                order.append('close')
+        transport = UsbTransport('test')
+        transport.client = Native()
+        read = asyncio.create_task(transport.read_capture_stream())
+        self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+        read.cancel()
+        await asyncio.gather(read, return_exceptions=True)
+        closing = asyncio.create_task(transport.close())
+        try:
+            self.assertTrue(await asyncio.to_thread(stopped.wait, 1))
+            self.assertEqual(order, [])
+        finally:
+            release.set()
+            await closing
+        self.assertEqual(order, ['read', 'close'])
+        self.assertFalse(transport.stream_pending)
+
+    async def test_alternate_failure_visible_to_stream_caller_but_not_terminal_close(self):
+        class Native:
+            streaming = True
+            closed = False
+            def stop_stream(self): pass
+            def close_stream(self): raise OSError('alternate setting failed')
+            def close(self): self.closed = True
+        transport = UsbTransport('test')
+        native = transport.client = Native()
+        with self.assertRaisesRegex(OSError, 'alternate setting'):
+            await transport.close_capture_stream()
+        await transport.close()
+        self.assertTrue(native.closed)
+        self.assertIsNone(transport.client)
+
     async def test_aborted_worker_error_after_reader_cancel_is_consumed(self):
         entered=threading.Event();release=threading.Event();warnings=[]
         class Native:

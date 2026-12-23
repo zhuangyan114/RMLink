@@ -103,7 +103,8 @@ static size_t process(const request_t *job, uint8_t *out)
     if (r[0] == 0x82) {
         size_t n = rmlink_flash_command(job->transport, job->session, r, job->len, out,
             capacity, &s_owner, rmlink_capture_raw_allowed());
-        if (job->len >= 2 && r[1] == 4 && n >= 3 && !out[2])
+        if (job->len >= 2 && (r[1] == 4 || r[1] == RM_FLASH_START_PIPELINE ||
+            r[1] == RM_FLASH_START_COMPARE) && n >= 3 && !out[2])
             rmlink_capture_closed(job->transport, job->session);
         return n;
     }
@@ -178,19 +179,30 @@ static void swd_task(void *arg)
     DAP_Setup();
     request_t job;
     uint8_t out[RMLINK_PACKET_SIZE];
+    bool usb_pipeline = false;
     for (;;) {
+        /* TinyUSB shares CPU0 with the busy SWD loop. Let both USB RX (5)
+         * and TX (4) preempt it instead of waiting a tick per packet.
+         * Keep this through the final SEAL reply, including error/close. */
+        bool streaming = s_owner.transport == RMLINK_USB && rmlink_flash_pipeline_active();
+        if (streaming != usb_pipeline) {
+            usb_pipeline = streaming;
+            vTaskPrioritySet(NULL, streaming ? DEBUG_PROBE_TASK_PRI - 2 : DEBUG_PROBE_TASK_PRI);
+        }
         if (xQueueReceive(s_requests, &job, 0) != pdTRUE) {
             portENTER_CRITICAL(&s_active_mux);
             DAP_TransferBegin();
             s_active = s_owner;
             portEXIT_CRITICAL(&s_active_mux);
             bool sampled = rmlink_flash_run();
-            if (!sampled) sampled = rmlink_capture_run();
+            if (!sampled && !rmlink_flash_busy()) sampled = rmlink_capture_run();
             portENTER_CRITICAL(&s_active_mux);
             memset(&s_active, 0, sizeof(s_active));
             portEXIT_CRITICAL(&s_active_mux);
             update_runtime_state();
-            if (!sampled) ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            /* Upload packets wake us immediately. Also enforce the Flash
+             * deadline if the sender stalls after erasing a sector. */
+            if (!sampled) ulTaskNotifyTake(pdTRUE, rmlink_flash_busy() ? pdMS_TO_TICKS(100) : portMAX_DELAY);
             continue;
         }
         /* Only consecutive capture work may reuse AP setup. Even an info or

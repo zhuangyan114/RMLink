@@ -8,6 +8,7 @@ from rmlink_connector.management import ManagementError
 from rmlink_connector.service import Connector
 from rmlink_connector.state import State
 from rmlink_connector.target import TargetAccessError
+from rmlink_connector.usb_transport import UsbTransport
 
 ID='50787d15a924'
 class Probe:
@@ -100,6 +101,36 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class RefreshTests(unittest.IsolatedAsyncioTestCase):
+    async def test_auto_reconnect_after_unplug_during_usb_capture(self):
+        class Unplugged:
+            streaming = True
+            closed = False
+            def stop_stream(self):
+                raise PermissionError('WinError 22')
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as directory:
+            connector = Connector(State(directory))
+            device = Device(ID, 'model', '0.0.0.0', 3241, '0.3.5')
+            connector.state.data['paired'][ID] = dict(device.as_dict(), transport='auto')
+            old = UsbTransport(ID.upper())
+            native = old.client = Unplugged()
+            broken = connector.brokers[ID] = Broker(old, ID)
+            broken.failed = 'WinError 22'
+            connector.board_links[ID] = {'usb_mounted': True}
+            try:
+                with patch('rmlink_connector.service.UsbTransport', Probe):
+                    await connector.refresh(run_discover=False, respect_backoff=True)
+                self.assertTrue(native.closed)
+                self.assertIsNone(old.client)
+                self.assertIsNot(connector.brokers[ID], broken)
+                self.assertNotIn(ID, connector.board_links)
+                self.assertEqual(connector.snapshot()['devices'][0]['active_transport'], 'usb')
+                self.assertEqual(connector.link_losses[ID], 1)
+            finally:
+                await connector.close()
+
     async def test_missing_usb_probe_does_not_block_later_paired_probe(self):
         missing='001122334455'
         attempted=[];transports=[]

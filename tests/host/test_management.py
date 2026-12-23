@@ -173,6 +173,47 @@ class ManagementTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(err.exception.code, 'TargetBusy')
         await self.connector.close_session(lease['session_id'])
 
+    async def test_unpair_clears_offline_ghost_entry_but_keeps_active_discovery(self):
+        offline_id = '10bda30ec8e4'
+        offline_dev = Device(offline_id, 'rmlink-0ec8e4.local', '192.168.137.150', 3241, '0.3.6')
+        self.connector.devices[offline_id] = offline_dev
+        self.connector.state.data['paired'][offline_id] = dict(offline_dev.as_dict(), alias='旧机')
+        self.connector.connection_errors[offline_id] = 'wifi: TimeoutError: timed out'
+        self.connector.usb_serials[offline_id] = offline_id.upper()
+
+        await self.connector.route('POST', '/v1/unpair', {'device_id': offline_id})
+        self.assertNotIn(offline_id, self.connector.state.data['paired'])
+        self.assertNotIn(offline_id, self.connector.devices)
+        self.assertNotIn(offline_id, self.connector.connection_errors)
+        self.assertNotIn(offline_id, self.connector.usb_serials)
+
+        # Actively discovered device remains visible as unpaired after unpair.
+        self.connector.lan.note(ID, 'mdns')
+        self.connector.connection_errors[ID] = 'wifi: transient'
+        await self.connector.route('POST', '/v1/unpair', {'device_id': ID})
+        self.assertNotIn(ID, self.connector.state.data['paired'])
+        self.assertIn(ID, self.connector.devices)
+        self.assertNotIn(ID, self.connector.connection_errors)
+        snap_item = next(d for d in self.connector.snapshot()['devices'] if d['device_id'] == ID)
+        self.assertFalse(snap_item['paired'])
+
+    async def test_unpair_blocked_during_firmware_upload_and_pending_pair(self):
+        from rmlink_connector.firmware import FirmwareError
+        self.connector.management.firmware.uploads[ID] = {'id': 'up-1'}
+        try:
+            with self.assertRaises(FirmwareError):
+                await self.connector.route('POST', '/v1/unpair', {'device_id': ID})
+        finally:
+            self.connector.management.firmware.uploads.pop(ID, None)
+
+        self.connector.lan.pending[ID] = 'req-1'
+        try:
+            with self.assertRaises(TargetAccessError) as err:
+                await self.connector.route('POST', '/v1/unpair', {'device_id': ID})
+            self.assertEqual(err.exception.code, 'TargetBusy')
+        finally:
+            self.connector.lan.pending.pop(ID, None)
+
 
 class RateTests(unittest.TestCase):
     def test_rates_use_real_time_and_reset_on_reconnect_instead_of_showing_a_spike(self):

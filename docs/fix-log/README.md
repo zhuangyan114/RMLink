@@ -12,6 +12,8 @@
 
 ## 修改记录
 
+- 2026-12-23 · 功能 · [RMLink Web 控制台、无黑框启动器与增量流水烧录（0.5.0）](2026-12-23-web-console-and-release-050.md)
+
 - 2026-12-18 · 功能 · [采样流带内 Wi-Fi RSSI 上报（RMW3/RMW4 与 RMR1，0.4.0）](2026-12-18-inband-wifi-rssi.md)
 
 - 2026-12-18 · 功能 · [局域网安全连接、多 Wi-Fi 管理、板端别名、多机授权与 OpenOCD 代理（0.4.0）](2026-12-18-lan-security-and-multi-wifi.md)

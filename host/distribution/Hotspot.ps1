@@ -14,12 +14,14 @@ try {
         } catch { }
     }
     if ($null -eq $selected) {
-        @{supported=$true; connected=$false; message='Open Windows Settings > Network & Internet > Mobile hotspot; select 2.4 GHz.'} | ConvertTo-Json -Compress
+        @{supported=$true; connected=$false; band=$null; ssid=$null; message='Open Windows Settings > Network & Internet > Mobile hotspot; select 2.4 GHz.'} | ConvertTo-Json -Compress
     } else {
         $on = $selected.TetheringOperationalState.ToString() -eq 'On'
-        $band = if ($on) { $selected.GetCurrentAccessPointConfiguration().Band.ToString() } else { $null }
-        @{supported=$true; connected=$on; band=$band; message='RMLink uses a 2.4 GHz hotspot. This check does not print credentials.'} | ConvertTo-Json -Compress
+        $cfg = if ($on) { $selected.GetCurrentAccessPointConfiguration() } else { $null }
+        $band = if ($null -ne $cfg) { $cfg.Band.ToString() } else { $null }
+        $ssid = if ($null -ne $cfg) { $cfg.Ssid } else { $null }
+        @{supported=$true; connected=$on; band=$band; ssid=$ssid; message='RMLink uses a 2.4 GHz hotspot. This check does not print credentials.'} | ConvertTo-Json -Compress
     }
 } catch {
-    @{supported=$false; connected=$null; message='Hotspot state unavailable. Check Windows Settings > Network & Internet > Mobile hotspot.'} | ConvertTo-Json -Compress
+    @{supported=$false; connected=$null; band=$null; ssid=$null; message='Hotspot state unavailable. Check Windows Settings > Network & Internet > Mobile hotspot.'} | ConvertTo-Json -Compress
 }

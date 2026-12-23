@@ -1,5 +1,36 @@
 # 缓存烧录接口：固件 0.2.12、服务／SDK 0.2.7
 
+## 按物理扇区增量烧录
+
+Orbit 的 `begin` 启用 `skip_unchanged: true`。本机仍接收、组装并校验完整镜像，每个作业覆盖一组连续的完整物理扇区，沿用 ELF 空洞填充规则。服务在探针同时声明 CAPS bit6 和 bit7 时启用增量模式。未请求时不改变原有行为。旧固件按已有能力走流水或串行烧录。协议均为小端，摘要为 32 字节原始 SHA-256。
+
+| 0x82 子命令 | 请求载荷 | 行为 |
+| --- | --- | --- |
+| 13 EXPECT_SECTOR | operation u32、相对偏移 u32、扇区摘要 | 在 BEGIN 之后按扇区顺序提交。探针借用对应缓存槽保存摘要。 |
+| 14 START_COMPARE | operation u32 | 清单完整且尚未上传数据时独占目标。沿用烧录预检查、复位停核和断点清理。状态 14 按扇区读取目标到镜像缓存并计算摘要，状态 15 等待确认，期间不擦写。 |
+| 15 PLAN | operation u32 | 仅状态 15 可读。返回 operation u32、扇区数 u8、32 字节差异位图、比较用时 u64 微秒。第一个扇区对应首字节最低位，1 表示不同。 |
+| 11 START_PIPELINE | operation u32、原样返回的 32 字节位图 | 仅确认本次清单后才能启动差异扇区的加载和擦写。全相同时校验缓存的全镜像摘要，跳过加载、上传、擦写及重复回读，直接核对选项寄存器并按 reset_after 收尾。 |
+
+只对变化扇区按序发送 CHUNK，偏移和回包仍使用原镜像的相对地址，不能跨扇区。除最后一个变化扇区外均使用 SEAL_SECTOR 逐个放行。最后一个变化扇区由 SEAL 检查重建的完整镜像后放行，即使后续还有相同扇区。全部相同时不发 CHUNK、SEAL_SECTOR 和 SEAL。有变化时仍对整个作业范围做烧后逐字节比较。读取失败和错误清单不会被当成匹配，状态 14、15 也受原作业超时和取消约束。
+
+状态中的 `probe_received_bytes` 和 `programmed_bytes` 只计实际数据字节，`probe_verified_bytes` 覆盖整幅镜像。全相同时默认 `verification=probe_sha256`。服务另报 `changed_sectors` 绝对地址列表、`skipped_sectors` 数量、`upload_bytes` 计划字节数和 `probe_compare_us` 板端比较时间。`probe_compare_ms` 含清单发送、预检查、轮询，`probe_commit_ms` 从 START_COMPARE 开始，时间有重叠。
+
+## 可选扇区流水烧录
+
+Orbit 在本地服务的 `begin` 请求中传入 `sector_pipeline: true`。服务先在本机检查全部数据覆盖、镜像 SHA-256 和目标扇区范围。收到 HTTP `commit` 后，只有板端 `0x82 CAPS` 声明 features bit6 才提前启动。未请求或未声明时沿用下文的先上传再提交时序。
+
+| 板端子命令 | 小端请求载荷 | 行为 |
+| --- | --- | --- |
+| 11 START_PIPELINE | operation u32 | 仅接受刚 BEGIN、尚未接收数据且可独占目标的作业。启动预检查、加载算法和首扇区擦除，成功响应载荷为空。 |
+| 12 SEAL_SECTOR | operation u32、相对镜像起点的扇区偏移 u32、扇区 SHA-256 原始 32 B | 按目标扇区表检查下一个非末尾扇区。整个扇区已收到且摘要匹配才放行写入，成功响应载荷为空。 |
+| 3 SEAL | operation u32 | 全部字节到齐后核对 BEGIN 的整包 SHA-256，放行剩余数据。流水模式不再发 4 COMMIT。 |
+
+CHUNK 的偏移、CRC32 和重复包规则不变。服务将扇区确认和数据按序放入最多 8 帧的同一批次。SWD 执行器逐扇区擦除、逐页写入，擦除先完成时保持独占并进入状态 13（`wait_sector`），新包到达立即唤醒。流水模式禁用整片擦除。任何成功结果仍要求完整回读比较和选项寄存器核对。
+
+**上传中途目标可能已被擦写。** 启动回包丢失、取消、超时或摘要失败均不自动重放或切换烧录路径。失败时尽力停核，重新烧录需新建作业。进度字段 `sector_pipeline` 表示实际采用的模式。流水模式的 `probe_commit_ms` 从 START_PIPELINE 起算，包含上传，不能再与 `probe_upload_ms` 相加。
+
+## 历史协议和扩展
+
 2026-10-19：[统一目标算法包](shared-target-package.md)扩展到 F407VE/F407IG/H723VG。目标选择、包 tag、64 KiB ProgramPage 编码与可选保持暂停扩展见该文档；以下保留 F103 历史协议和性能条件。
 
 0.2.13 扩展：features bit3 表示完整 64 KiB 镜像批量擦除，mask=15；结果增加 erase_strategy=mass/page，旧字段和命令兼容。[条件与验收](buffered-flash-0213.md)。

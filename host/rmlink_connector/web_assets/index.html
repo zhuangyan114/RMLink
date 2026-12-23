@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="rmlink-csrf" content="__RMLINK_CSRF__" />
+  <title>RMLink 控制台</title>
+  <link rel="icon" href="/favicon.ico" type="image/svg+xml" />
+  <link rel="stylesheet" href="/web/assets/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand" aria-label="RMLink 控制台">
+          <span class="brand-name">RMLink</span>
+          <span class="brand-sub">控制台</span>
+        </div>
+
+        <div class="device-switcher" id="deviceSwitcher">
+          <button type="button" class="pill-btn light-surface" id="deviceSwitcherBtn" aria-haspopup="true" aria-expanded="false">
+            <span class="dot" id="switcherDot"></span>
+            <span class="switcher-name" id="switcherName">正在加载设备...</span>
+            <span class="switcher-meta mono" id="switcherMeta"></span>
+            <svg class="chev" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.5 6.25 8 9.75l3.5-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+
+          <div class="popover" id="devicePopover" role="menu" aria-hidden="true">
+            <div class="pop-head" id="popoverHead">
+              <div class="pop-head-left" id="popHeadNormalLeft">
+                <span>设备列表</span>
+                <span class="mono pop-count" id="popoverCount">0 台</span>
+              </div>
+              <div class="pop-head-right" id="popHeadNormalRight">
+                <button type="button" class="pop-link-btn" id="btnPopManage" hidden>管理</button>
+              </div>
+              <div class="pop-head-manage" id="popHeadManage" hidden>
+                <div class="pop-manage-picks">
+                  <button type="button" class="pop-link-btn" id="btnPopPickOffline">选离线</button>
+                  <button type="button" class="pop-link-btn" id="btnPopPickAll">全选</button>
+                </div>
+                <button type="button" class="pop-link-btn strong" id="btnPopDone">完成</button>
+              </div>
+            </div>
+            <div class="pop-list" id="popoverList"></div>
+            <div class="pop-footer" id="popFooterNormal">
+              <button type="button" class="btn btn-sm light-surface" id="btnPopScan">
+                <svg class="ic" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.75v2.75h-2.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <span>扫描设备</span>
+              </button>
+              <button type="button" class="btn btn-sm light-surface" id="btnPopAddIp">
+                <svg class="ic" viewBox="0 0 16 16" fill="none"><path d="M8 3.25v9.5M3.25 8h9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                <span>按 IP 添加</span>
+              </button>
+            </div>
+            <div class="pop-footer" id="popFooterManage" hidden>
+              <button type="button" class="btn btn-sm light-surface" id="btnPopCancelManage">取消</button>
+              <button type="button" class="btn btn-sm btn-danger light-surface" id="btnPopDeleteSelected" disabled>移除所选</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="pill-btn light-surface" id="btnOpenUpdate">
+          <svg class="ic" viewBox="0 0 16 16" fill="none"><path d="M8 10.5V3m0 0L5.25 5.75M8 3l2.75 2.75M3 12.5h10" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span>固件与更新</span>
+          <span class="update-dot" id="updateDot" hidden></span>
+        </button>
+
+        <button type="button" class="pill-btn light-surface" id="btnOpenService">
+          <span class="dot ok" id="serviceDot"></span>
+          <span id="serviceBtnLabel">服务与诊断</span>
+        </button>
+
+        <div class="seg-group theme-toggle" id="themeToggle" role="radiogroup" aria-label="界面主题">
+          <div class="seg-lens" aria-hidden="true"></div>
+          <button type="button" class="seg-opt theme-opt" data-value="dark" role="radio" aria-checked="true">
+            <svg class="ic-xs" viewBox="0 0 16 16" fill="none"><path d="M12.5 9.8A5.25 5.25 0 0 1 6.2 3.5a5.25 5.25 0 1 0 6.3 6.3Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+            <span>深色</span>
+          </button>
+          <button type="button" class="seg-opt theme-opt" data-value="light" role="radio" aria-checked="false">
+            <svg class="ic-xs" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="2.75" stroke="currentColor" stroke-width="1.4"/><path d="M8 2v1.25M8 12.75V14M2 8h1.25M12.75 8H14M3.76 3.76l.88.88M11.36 11.36l.88.88M12.24 3.76l-.88.88M4.64 11.36l-.88.88" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+            <span>浅色</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Global Alert Banner (trial / busy / backend disconnect) -->
+    <div class="alert-strip" id="globalAlert" hidden>
+      <div class="alert-left">
+        <span class="dot" id="globalAlertDot"></span>
+        <span id="globalAlertText"></span>
+      </div>
+      <div class="alert-actions" id="globalAlertActions"></div>
+    </div>
+
+    <!-- Main 2-Column Workspace -->
+    <main class="workspace">
+      <!-- Left Rail: Connection & Live Link Stats -->
+      <aside class="rail">
+        <!-- Connection Card -->
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">CONNECTION</div>
+              <h2 class="card-title" id="devTitle">未选择设备</h2>
+            </div>
+            <span class="status-badge" id="devStatusBadge">
+              <span class="dot" id="devStatusDot"></span>
+              <span id="devStatusText">等待中</span>
+            </span>
+          </div>
+
+          <div class="kv-grid" id="devKvGrid">
+            <div class="kv-item">
+              <span class="kv-label">设备编号</span>
+              <div class="kv-val-row">
+                <span class="kv-val mono" id="kvDeviceId">—</span>
+                <button type="button" class="icon-mini" id="btnCopyId" title="复制设备编号" hidden>
+                  <svg viewBox="0 0 16 16" fill="none"><rect x="5.5" y="5.5" width="7.5" height="7.5" rx="1.5" stroke="currentColor" stroke-width="1.3"/><path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" stroke="currentColor" stroke-width="1.3"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">固件版本</span>
+              <span class="kv-val mono" id="kvFirmware">—</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">IPv4 地址</span>
+              <span class="kv-val mono" id="kvIp">—</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">当前通道</span>
+              <span class="kv-val" id="kvTransport">—</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">安全状态</span>
+              <span class="kv-val" id="kvSecurity">—</span>
+            </div>
+            <div class="kv-item">
+              <span class="kv-label">主机名</span>
+              <span class="kv-val mono truncate" id="kvHostname">—</span>
+            </div>
+          </div>
+
+          <!-- Transport Selector -->
+          <div class="field-block" id="transportBlock">
+            <div class="field-label-row">
+              <span class="field-label">传输偏好</span>
+              <span class="field-hint" id="transportHint">插入 USB 时优先有线</span>
+            </div>
+            <div class="seg-group seg-3" id="transportSeg" role="radiogroup" aria-label="传输偏好">
+              <div class="seg-lens" aria-hidden="true"></div>
+              <button type="button" class="seg-opt" data-value="auto" role="radio" aria-checked="true">自动</button>
+              <button type="button" class="seg-opt" data-value="usb" role="radio" aria-checked="false">仅 USB</button>
+              <button type="button" class="seg-opt" data-value="wifi" role="radio" aria-checked="false">仅 Wi-Fi</button>
+            </div>
+          </div>
+
+          <!-- Primary CTA & Quick Refresh -->
+          <div class="cta-row">
+            <button type="button" class="btn btn-primary btn-grow light-surface" id="btnPrimaryAction">
+              <span id="primaryActionLabel">扫描设备</span>
+            </button>
+            <button type="button" class="btn btn-icon light-surface" id="btnQuickScan" title="立即扫描并刷新">
+              <svg class="ic" viewBox="0 0 16 16" fill="none"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.75v2.75h-2.75" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+
+          <div class="inline-note err" id="connErrorBox" hidden></div>
+
+          <div class="card-foot-bar">
+            <div class="foot-meta">
+              <span class="muted">探针固件</span>
+              <span class="mono" id="footFirmware">—</span>
+            </div>
+            <button type="button" class="btn btn-sm light-surface" id="btnFootFirmware">升级固件</button>
+          </div>
+        </section>
+
+        <!-- Link Stats Card -->
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <div class="eyebrow">LINK TELEMETRY</div>
+              <h2 class="card-title">实时链路统计</h2>
+            </div>
+            <span class="muted-tag mono" id="statSamplingBadge">空闲</span>
+          </div>
+
+          <div class="stat-list">
+            <div class="stat-row">
+              <div class="stat-key">
+                <span class="stat-code mono">RX</span>
+                <span>接收速率</span>
+              </div>
+              <span class="stat-val mono" id="statRx">0 B/s</span>
+            </div>
+            <div class="stat-row">
+              <div class="stat-key">
+                <span class="stat-code mono">TX</span>
+                <span>发送速率</span>
+              </div>
+              <span class="stat-val mono" id="statTx">0 B/s</span>
+            </div>
+            <div class="stat-row">
+              <div class="stat-key">
+                <span class="stat-code mono">SIG</span>
+                <span>Wi-Fi 信号</span>
+              </div>
+              <span class="stat-val mono" id="statRssi">—</span>
+            </div>
+            <div class="stat-row">
+              <div class="stat-key">
+                <span class="stat-code mono">MTU</span>
+                <span>协商包长</span>
+              </div>
+              <span class="stat-val mono" id="statMtu">—</span>
+            </div>
+          </div>
+
+          <div class="mini-divider"></div>
+
+          <div class="mini-foot">
+            <span>累计重连 <strong class="mono" id="statLosses">0</strong></span>
+            <span>活动订阅 <strong class="mono" id="statSubs">0</strong></span>
+          </div>
+        </section>
+
+        <!-- Quick External Links -->
+        <nav class="rail-links" aria-label="项目与文档链接">
+          <a
+            class="rail-link-card star light-surface"
+            id="linkRepoStar"
+            href="https://github.com/zhuangyan114/RMLink"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <div class="rail-link-top">
+              <span class="rail-link-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="none">
+                  <path d="M8 2.1l1.78 3.6 3.97.58-2.88 2.8.68 3.95L8 11.16 4.45 13.03l.68-3.95-2.88-2.8 3.97-.58L8 2.1Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <svg class="rail-link-ext" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M6 4h6v6M12 4 5.5 10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <div class="rail-link-title">点个 Star</div>
+            <div class="rail-link-sub">GitHub 仓库主页</div>
+          </a>
+
+          <a
+            class="rail-link-card guide light-surface"
+            id="linkUserGuide"
+            href="https://github.com/zhuangyan114/RMLink/blob/main/docs/user-guide.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <div class="rail-link-top">
+              <span class="rail-link-icon" aria-hidden="true">
+                <svg viewBox="0 0 16 16" fill="none">
+                  <path d="M2.75 3.5A1.5 1.5 0 0 1 4.25 2h2.5A1.75 1.75 0 0 1 8.5 3.75v9.5a1.25 1.25 0 0 0-1.25-1.25h-3a1.5 1.5 0 0 1-1.5-1.5v-7Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                  <path d="M13.25 3.5A1.5 1.5 0 0 0 11.75 2h-2.5A1.75 1.75 0 0 0 7.5 3.75v9.5A1.25 1.25 0 0 1 8.75 12h3a1.5 1.5 0 0 0 1.5-1.5v-7Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+                </svg>
+              </span>
+              <svg class="rail-link-ext" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                <path d="M6 4h6v6M12 4 5.5 10.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
+            <div class="rail-link-title">使用教程</div>
+            <div class="rail-link-sub">配网与调试指南</div>
+          </a>
+        </nav>
+      </aside>
+
+      <!-- Right Main Workspace -->
+      <section class="card main-panel">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow" id="panelEyebrow">WI-FI PROVISIONING</div>
+            <h2 class="card-title" id="panelTitle">Wi-Fi 配置</h2>
+          </div>
+
+          <div class="seg-group tab-bar" id="mainTabBar" role="tablist" aria-label="功能分区">
+            <div class="seg-lens" aria-hidden="true"></div>
+            <button type="button" class="seg-opt tab-opt" data-value="wifi" role="tab" aria-selected="true">Wi-Fi 配置</button>
+            <button type="button" class="seg-opt tab-opt" data-value="debug" role="tab" aria-selected="false">开始调试</button>
+            <button type="button" class="seg-opt tab-opt" data-value="monitor" role="tab" aria-selected="false">实时监控</button>
+            <button type="button" class="seg-opt tab-opt" data-value="device" role="tab" aria-selected="false">权限与设备</button>
+          </div>
+        </div>
+
+        <div class="sliding-content panel-body" id="panelSliding">
+          <div class="slide-live" id="panelContent">
+            <!-- Rendered dynamically by app.js -->
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal Container -->
+  <div class="modal-backdrop" id="modalBackdrop" aria-hidden="true">
+    <div class="modal-dialog" id="modalDialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-head">
+        <div>
+          <div class="eyebrow" id="modalEyebrow">DIALOG</div>
+          <h3 class="modal-title" id="modalTitle">标题</h3>
+        </div>
+        <button type="button" class="icon-close" id="btnModalClose" aria-label="关闭窗口">
+          <svg viewBox="0 0 16 16" fill="none"><path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
+  <!-- Toast Stack -->
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+  <script type="module" src="/web/assets/app.js"></script>
+</body>
+</html>

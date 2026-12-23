@@ -30,6 +30,7 @@ from .diagnostics import decode_health,decode_performance,decode_read_recovery,d
 from .runtime_diagnostics import monitor_event_loop
 from .management import Management, ManagementError
 from .firmware import FirmwareError
+from .web import WebConsole
 from rmlink_native_usb import UsbClient
 from rmlink_protocol import MAX_PACKET_SIZE, PACKET_COUNT
 
@@ -58,6 +59,7 @@ class Connector:
         self.management=Management(self)
         self.link_losses={}
         self.lan=Lan(self)
+        self.web=WebConsole(self)
 
     def device_lock(self, key):
         lock = self._device_locks.get(key)
@@ -618,6 +620,8 @@ class Connector:
                     raise ValueError('Use the dedicated device management API')
                 responses = await broker.submit(sid, packets, body.get('priority','control'))
                 return {'responses': [r.hex() for r in responses]}
+        if method == 'POST' and path == '/v1/web/ticket':
+            return self.web.mint_ticket()
         if method == 'POST' and path == '/v1/shutdown':
             if self.management.firmware.uploads: raise FirmwareError('固件升级尚未完成，请先完成或取消升级')
             self.stopping.set(); return {'stopping': True}
@@ -675,7 +679,36 @@ class Connector:
                         if name in headers: raise ValueError('Duplicate HTTP header')
                         headers[name] = value.strip()
                     keep_alive = headers.get('connection', '').lower() == 'keep-alive'
-                    if 'origin' in headers or 'transfer-encoding' in headers:
+                    route_path, _, query = path.partition('?')
+                    if not route_path.startswith('/v1/'):
+                        if 'transfer-encoding' in headers:
+                            code, response, keep_alive = 403, {'error': 'browser_or_chunked_request_denied'}, False
+                        else:
+                            length = int(headers.get('content-length', 0))
+                            if not 0 <= length <= MAX_PACKET_SIZE * PACKET_COUNT * 2 + 1024:
+                                raise ValueError('HTTP body limit')
+                            data = await asyncio.wait_for(reader.readexactly(length), 3) if length else b''
+                            w_code, w_ctype, w_body, w_headers = await self.web.handle_http(method, path, headers, data)
+                            if w_code >= 400 or self.stopping.is_set() or requests_served >= 500:
+                                keep_alive = False
+                            conn_header = 'Connection: keep-alive\r\nKeep-Alive: timeout=15, max=500' if keep_alive else 'Connection: close'
+                            extra = ''.join(f'{k}: {v}\r\n' for k, v in w_headers)
+                            head = (
+                                f'HTTP/1.1 {w_code} Result\r\n'
+                                f'Content-Type: {w_ctype}\r\n'
+                                f'Content-Length: {len(w_body)}\r\n'
+                                f'{extra}'
+                                f'{conn_header}\r\n\r\n'
+                            ).encode('ascii')
+                            writer.write(head + w_body)
+                            try:
+                                await asyncio.wait_for(writer.drain(), 3)
+                            except (OSError, TimeoutError):
+                                return
+                            if not keep_alive:
+                                return
+                            continue
+                    elif 'origin' in headers or 'transfer-encoding' in headers:
                         code, response, keep_alive = 403, {'error': 'browser_or_chunked_request_denied'}, False
                     elif not hmac.compare_digest(headers.get('authorization', ''), 'Bearer ' + self.state.data['token']):
                         code, response, keep_alive = 401, {'error': 'authentication_required'}, False
@@ -685,7 +718,6 @@ class Connector:
                         data = await asyncio.wait_for(reader.readexactly(length), 3)
                         body = json.loads(data) if data else {}
                         if not isinstance(body, dict): raise ValueError('Expected JSON object')
-                        route_path,_,query=path.partition('?')
                         if method=='GET' and route_path.startswith('/v1/sessions/') and route_path.endswith('/stream'):
                             parts=route_path.split('/')
                             if len(parts)!=5: raise ValueError('Stream path invalid')
@@ -754,6 +786,7 @@ class Connector:
 
     async def close(self):
         self.stopping.set()
+        await self.web.close()
         await self.lan.close()
         if self.loop_monitor:self.loop_monitor.cancel();await asyncio.gather(self.loop_monitor,return_exceptions=True)
         if self.background: self.background.cancel(); await asyncio.gather(self.background, return_exceptions=True)

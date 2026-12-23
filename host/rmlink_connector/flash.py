@@ -51,12 +51,19 @@ class FlashProgrammer:
             if type(verify_on_host) is not bool:raise ValueError('verify_on_host must be boolean')
             reset_after=body.get('reset_after',True)
             if type(reset_after) is not bool:raise ValueError('reset_after must be boolean')
+            pipeline=body.get('sector_pipeline',False)
+            if type(pipeline) is not bool:raise ValueError('sector_pipeline must be boolean')
+            incremental=body.get('skip_unchanged',False)
+            if type(incremental) is not bool:raise ValueError('skip_unchanged must be boolean')
             address=body.get('address',0x08000000);length=body.get('byte_length');digest=body.get('sha256')
             flash_sectors(self.profile,address,length)
             if not isinstance(digest,str) or len(digest)!=64 or any(c not in '0123456789abcdef' for c in digest):raise ValueError('sha256 required')
             self.image=bytearray(length);self.received=bytearray(length);self.address=address;self.digest=digest;self.cancelled=False;self.backend=backend;self.verify_on_host=verify_on_host
             self.staged_profile=self.profile['name']
+            self.received_count=0
             self.reset_after=reset_after
+            self.pipeline=pipeline or incremental
+            self.incremental=incremental
             self.progress={'phase':'staging','programmed_bytes':0,'erased_pages':0,'verified':False,
                            'address':address,'byte_length':length,'image_sha256':digest,'target':self.staged_profile,'pack_tag':PACK_TAG,
                            'host_verified':False,'probe_verified':False,'verification':'pending'}
@@ -65,10 +72,14 @@ class FlashProgrammer:
             if self.progress['phase']!='staging':raise ValueError('Begin a new upload before staging data')
             offset=body.get('offset');data=bytes.fromhex(body.get('data',''))
             if self.image is None or type(offset) is not int or offset<0 or not 1<=len(data)<=4096 or offset+len(data)>len(self.image):raise ValueError('Upload chunk range')
-            for i,b in enumerate(data):
-                if self.received[offset+i] and self.image[offset+i]!=b:raise ValueError('Conflicting upload overlap')
-            self.image[offset:offset+len(data)]=data;self.received[offset:offset+len(data)]=b'\x01'*len(data)
-            return {'received_bytes':sum(self.received)}
+            end=offset+len(data)
+            new_bytes=self.received.count(0,offset,end)
+            if new_bytes!=len(data):
+                for i,b in enumerate(data,offset):
+                    if self.received[i] and self.image[i]!=b:raise ValueError('Conflicting upload overlap')
+            self.image[offset:end]=data;self.received[offset:end]=b'\x01'*len(data)
+            self.received_count+=new_bytes
+            return {'received_bytes':self.received_count}
         raise ValueError('Unsupported Flash staging action')
 
     def check_cancel(self):
@@ -118,7 +129,8 @@ class FlashProgrammer:
         state,error,flags,op,address,size,received,erased,programmed,verified,us,fault=struct.unpack('<BBBIIIIIIIQI',data)
         if op!=operation or address!=self.address or size!=len(self.image):raise ValueError('Probe Flash operation identity changed')
         names={1:'upload_probe',2:'probe_ready',3:'preflight',4:'load_algorithm',5:'erase',6:'program',
-               7:'verify_page',8:'verify_probe',9:'reset',10:'probe_complete',11:'failed',12:'cancelled'}
+               7:'verify_page',8:'verify_probe',9:'reset',10:'probe_complete',11:'failed',12:'cancelled',13:'wait_sector',
+               14:'compare_sectors',15:'plan_ready'}
         result=dict(phase=names.get(state,'unknown'),probe_state=state,probe_error=error,
                     probe_received_bytes=received,erased_pages=erased,programmed_bytes=programmed,
                     probe_verified_bytes=verified,probe_elapsed_us=us,probe_error_address=fault,
@@ -139,6 +151,74 @@ class FlashProgrammer:
             active_clock_hz=active,fallback_clock_hz=4000000 if downgraded else 0,
             sector_address=sector,sector_size=size,erase_operations=erases,elapsed_us=us)
 
+    async def send_manifest(self,operation,sectors):
+        self.progress['phase']='compare_sectors'
+        for sector in sectors:
+            self.check_cancel()
+            offset=sector['address']-self.address
+            digest=hashlib.sha256(memoryview(self.image)[offset:offset+sector['size']]).digest()
+            await self.probe_command(13,struct.pack('<II',operation,offset)+digest)
+
+    async def read_plan(self,operation,sectors,deadline):
+        while True:
+            self.check_cancel()
+            status=await self.probe_status(operation)
+            if status['probe_state']==15:break
+            if status['probe_state'] not in (3,14):
+                raise RuntimeError(f'Probe compare failed, error={status["probe_error"]}')
+            if time.perf_counter()>=deadline:raise TimeoutError('Sector comparison deadline')
+            await asyncio.sleep(.01)
+        data=await self.probe_command(15,struct.pack('<I',operation))
+        op,count,bits,elapsed=struct.unpack('<IB32sQ',data)
+        mask=int.from_bytes(bits,'little')
+        if op!=operation or count!=len(sectors) or mask>>count:
+            raise ValueError('Invalid probe sector plan')
+        changed=[s for i,s in enumerate(sectors) if mask&(1<<i)]
+        self.progress.update(changed_sectors=[s['address'] for s in changed],skipped_sectors=count-len(changed),
+                             upload_bytes=sum(s['size'] for s in changed),probe_compare_us=elapsed)
+        return changed,bits
+
+    def upload_frames(self,operation,chunk,pipeline,changed=None):
+        # Keep sector seals in the ordered CHUNK batches, without an extra
+        # round trip at each boundary. The last sector uses the image SEAL.
+        sectors=changed if changed is not None else (flash_sectors(self.profile,self.address,len(self.image))
+                 if pipeline else [dict(address=self.address,size=len(self.image))])
+        sent=0
+        for index,sector in enumerate(sectors):
+            start=sector['address']-self.address
+            end=start+sector['size']
+            for at in range(start,end,chunk):
+                data=bytes(self.image[at:min(at+chunk,end)])
+                packet=b'\x82\x02'+struct.pack('<IIHI',operation,at,len(data),zlib.crc32(data))+data
+                sent+=len(data)
+                yield packet,b'\x82\x02\0'+struct.pack('<I',at+len(data)),sent
+            if index+1<len(sectors):
+                digest=hashlib.sha256(memoryview(self.image)[start:end]).digest()
+                yield b'\x82\x0c'+struct.pack('<II',operation,start)+digest,b'\x82\x0c\0',sent
+
+    async def upload_probe(self,operation,chunk,pipeline,changed=None):
+        target=self.target
+        packets=[];expected=[];upload_packets=upload_batches=0
+        next_status=time.perf_counter()+.1
+        for packet,ack,end in self.upload_frames(operation,chunk,pipeline,changed):
+            self.check_cancel()
+            packets.append(packet);expected.append(ack)
+            if len(packets)<8 and end<self.progress['upload_bytes']:continue
+            replies=await target.broker.submit(target.source,packets,'control')
+            target.packet_count+=len(packets);upload_packets+=len(packets);upload_batches+=1
+            if list(replies)!=expected:
+                raise ConnectionError('Probe Flash upload incomplete; no implicit replay')
+            self.progress['probe_received_bytes']=end
+            packets=[];expected=[]
+            if pipeline and time.perf_counter()>=next_status:
+                status=await self.probe_status(operation)
+                if status['probe_state'] in (10,11,12):
+                    raise RuntimeError(f'Probe stopped during upload, error={status["probe_error"]}')
+                next_status=time.perf_counter()+.1
+        self.check_cancel()
+        await self.probe_command(3,struct.pack('<I',operation))
+        self.progress.update(upload_packets=upload_packets,upload_batches=upload_batches)
+
     async def commit_probe(self):
         target=self.target;operation=secrets.randbelow(0xffffffff)+1
         self.progress.update(backend='probe',operation_id=operation,verified=False)
@@ -151,31 +231,53 @@ class FlashProgrammer:
             if not 1<=chunk<=target.broker.packet_size-16:raise ValueError('Probe upload chunk capacity')
             if not self.reset_after and not caps[10]&16:raise ValueError('Probe firmware upgrade required for sparse Flash jobs')
             recovery_supported=bool(caps[10]&32)
-            self.progress['erase_strategy']='mass' if caps[10]&8 and self.address==self.profile['flashBase'] and len(self.image)==self.profile['flashSize'] else 'page' if self.profile['profileId']==1 else 'sector'
+            pipeline=self.pipeline and bool(caps[10]&64)
+            incremental=self.incremental and pipeline and bool(caps[10]&128)
+            self.progress.update(sector_pipeline=pipeline,skip_unchanged=incremental,upload_bytes=len(self.image))
+            self.progress['erase_strategy']='mass' if not pipeline and caps[10]&8 and self.address==self.profile['flashBase'] and len(self.image)==self.profile['flashSize'] else 'page' if self.profile['profileId']==1 else 'sector'
             options=[await target.read_word(a) for a in self.option_registers()]
             begin=await target.packet(b'\x82\x01'+struct.pack('<III',operation,self.address,len(self.image))+bytes.fromhex(self.digest)+(bytes([0xa5,int(self.reset_after)]) if caps[10]&16 else b''))
             if begin==b'\x82\x01\x04':raise ProbeImageMemoryUnavailable('Probe image cache memory unavailable')
             if begin!=b'\x82\x01\0':raise ConnectionError('Probe Flash BEGIN failed: '+begin.hex())
             created=True
-            self.progress['phase']='upload_probe';start=time.perf_counter()
-            packets=[];ends=[];upload_packets=upload_batches=0
-            for at in range(0,len(self.image),chunk):
-                self.check_cancel();data=bytes(self.image[at:at+chunk])
-                packets.append(b'\x82\x02'+struct.pack('<IIHI',operation,at,len(data),zlib.crc32(data))+data);ends.append(at+len(data))
-                if len(packets)==8 or at+len(data)==len(self.image):
-                    replies=await target.broker.submit(target.source,packets,'control')
-                    target.packet_count+=len(packets);upload_packets+=len(packets);upload_batches+=1
-                    if len(replies)!=len(packets) or any(reply!=b'\x82\x02\0'+struct.pack('<I',end) for reply,end in zip(replies,ends)):
-                        raise ConnectionError('Probe Flash upload incomplete; no implicit replay')
-                    self.progress['probe_received_bytes']=ends[-1];packets=[];ends=[]
-            await self.probe_command(3,struct.pack('<I',operation))
-            timings['probe_upload_ms']=(time.perf_counter()-start)*1000
-            self.progress.update(phase='probe_ready',upload_packets=upload_packets,upload_batches=upload_batches)
-            self.check_cancel();commit_sent=True;start=time.perf_counter()
-            # Set before sending: a lost response does not mean commit did not run.
-            self.progress['write_completion_may_be_unknown']=True
-            await self.probe_command(4,struct.pack('<I',operation))
-            target.breakpoints.clear();deadline=asyncio.get_running_loop().time()+(150 if self.profile['profileId']==1 else 630);cancel_sent=False
+            self.progress['phase']='upload_probe'
+            async def start_probe(sub):
+                nonlocal commit_sent
+                self.check_cancel()
+                # A lost acknowledgement cannot exclude target writes.
+                commit_sent=True
+                self.progress['write_completion_may_be_unknown']=True
+                started=time.perf_counter()
+                await self.probe_command(sub,struct.pack('<I',operation))
+                target.breakpoints.clear()
+                return started
+
+            changed=None
+            timeout=150 if self.profile['profileId']==1 else 630
+            if incremental:
+                sectors=flash_sectors(self.profile,self.address,len(self.image))
+                compare_start=time.perf_counter()
+                await self.send_manifest(operation,sectors)
+                start=await start_probe(14)
+                changed,bits=await self.read_plan(operation,sectors,start+timeout)
+                timings['probe_compare_ms']=(time.perf_counter()-compare_start)*1000
+                self.check_cancel()
+                self.progress['write_completion_may_be_unknown']=bool(changed)
+                await self.probe_command(11,struct.pack('<I',operation)+bits)
+            elif pipeline:start=await start_probe(11)
+            upload_start=time.perf_counter()
+            if self.progress['upload_bytes']:
+                self.progress['phase']='upload_probe'
+                await self.upload_probe(operation,chunk,pipeline,changed)
+                timings['probe_upload_ms']=(time.perf_counter()-upload_start)*1000
+            else:
+                self.progress.update(upload_packets=0,upload_batches=0)
+                timings['probe_upload_ms']=0
+            if not pipeline:
+                self.progress['phase']='probe_ready'
+                start=await start_probe(4)
+            deadline=start+timeout
+            cancel_sent=False
             while True:
                 status=await self.probe_status(operation)
                 if recovery_supported:
@@ -193,16 +295,18 @@ class FlashProgrammer:
                         raise ConnectionError('Probe rejected cancellation in a nonterminal state')
                     if reply!=b'\x82\x06\0':raise ConnectionError('Probe Flash cancellation failed: '+reply.hex())
                     cancel_sent=True
-                if asyncio.get_running_loop().time()>=deadline:raise TimeoutError('Buffered Flash operation deadline')
+                if time.perf_counter()>=deadline:raise TimeoutError('Buffered Flash operation deadline')
                 await asyncio.sleep(.02)
             timings['probe_commit_ms']=(time.perf_counter()-start)*1000
             self.progress['probe_stage_us']=dict(zip(('upload','preflight','loader','erase','program','page_verify','full_verify'),
                 struct.unpack('<QQQQQQQ',await self.probe_command(9,struct.pack('<I',operation)))))
             if status['probe_state']!=10:raise RuntimeError(f'Probe Flash ended in {status["phase"]}, error={status["probe_error"]}')
-            if not status['probe_verified'] or status['programmed_bytes']!=len(self.image) or status['probe_verified_bytes']!=len(self.image):
+            if not status['probe_verified'] or status['programmed_bytes']!=self.progress['upload_bytes'] or status['probe_verified_bytes']!=len(self.image):
                 raise RuntimeError('Incomplete probe verification')
+            if incremental and (status['erased_pages']!=len(changed) or status['probe_received_bytes']!=self.progress['upload_bytes']):
+                raise RuntimeError('Probe counters do not match sector plan')
             timings['host_verify_ms']=0
-            self.progress['verification']='probe_full_compare'
+            self.progress['verification']='probe_full_compare' if self.progress['upload_bytes'] else 'probe_sha256'
             if self.verify_on_host:
                 self.progress['phase']='verify_host';start=time.perf_counter();digest=hashlib.sha256()
                 for at in range(0,len(self.image),4096):
@@ -220,13 +324,18 @@ class FlashProgrammer:
             self.progress['write_completion_may_be_unknown']=commit_sent and not terminal or self.progress.get('write_completion_may_be_unknown',False)
             if created and not terminal:
                 try:
-                    await self.probe_command(6,struct.pack('<I',operation))
+                    # A probe-side hash or SWD failure may already be terminal.
+                    # CANCEL then returns STATE. Still collect the actual fault.
+                    reply=await target.packet(b'\x82\x06'+struct.pack('<I',operation))
+                    if reply not in (b'\x82\x06\0',b'\x82\x06\x03'):
+                        raise ConnectionError('Probe Flash cancellation failed: '+reply.hex())
                     deadline=asyncio.get_running_loop().time()+2
                     while asyncio.get_running_loop().time()<deadline:
                         status=await self.probe_status(operation)
-                        if status['probe_state'] in (10,11,12):break
+                        if status['probe_state'] in (10,11,12):terminal=True;break
                         await asyncio.sleep(.02)
                 except Exception as error:self.progress['probe_cleanup_error']=str(error)
+                if commit_sent and not terminal:self.progress['write_completion_may_be_unknown']=True
             raise
 
     async def commit(self,before_commit=None):
@@ -248,6 +357,7 @@ class FlashProgrammer:
                     try:return await self.commit_probe()
                     except ProbeImageMemoryUnavailable:
                         if self.backend!='auto':raise
+                        self.progress.update(sector_pipeline=False,skip_unchanged=False)
                         self.progress.pop('operation_id',None)
                         self.progress['probe_fallback']='image_cache_memory_unavailable'
                 code=self.code()

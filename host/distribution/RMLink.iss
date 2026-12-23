@@ -30,7 +30,8 @@ SolidCompression=yes
 ChangesEnvironment=yes
 CloseApplications=no
 RestartApplications=no
-UninstallDisplayIcon={app}\bin\rmlink.exe
+SetupIconFile={#PayloadDirectory}\rmlink.ico
+UninstallDisplayIcon={app}\bin\RMLinkConsole.exe
 UninstallDisplayName=RMLink {#AppVersion}
 VersionInfoVersion={#AppVersion}.0
 LicenseFile={#PayloadDirectory}\licenses\RMLink-LICENSE.txt
@@ -61,20 +62,20 @@ chinesesimplified.ConfigureError=程序文件已安装，但命令或登录自�
 
 [Tasks]
 Name: "addtopath"; Description: "{cm:AddToPath}"
+Name: "desktopicon"; Description: "{cm:DesktopIcon}"
 Name: "startlogon"; Description: "{cm:StartAtLogon}"; Flags: unchecked
-Name: "desktopicon"; Description: "{cm:DesktopIcon}"; Flags: unchecked
 
 [Files]
 Source: "{#PayloadDirectory}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PayloadDirectory}\Manage-Installation.ps1"; Flags: dontcopy
 
 [Icons]
-Name: "{userprograms}\RMLink\RMLink"; Filename: "{app}\bin\rmlink.exe"; WorkingDir: "{app}"
+Name: "{userprograms}\RMLink\RMLink"; Filename: "{app}\bin\RMLinkConsole.exe"; WorkingDir: "{app}"
 Name: "{userprograms}\RMLink\{cm:Readme}"; Filename: "{sys}\notepad.exe"; Parameters: """{app}\README.txt"""
-Name: "{userdesktop}\RMLink"; Filename: "{app}\bin\rmlink.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userdesktop}\RMLink"; Filename: "{app}\bin\RMLinkConsole.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\bin\rmlink.exe"; Description: "{cm:Launch}"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\bin\RMLinkConsole.exe"; Description: "{cm:Launch}"; Flags: postinstall nowait skipifsilent
 
 [Code]
 function Lifecycle(const Action, Script, Extra: String): Boolean;

@@ -15,14 +15,12 @@ from unittest.mock import MagicMock, patch
 
 from rmlink_connector.broker import Broker
 from rmlink_connector.client import ApiClient
-from rmlink_connector.console import Terminal
 from rmlink_connector.controller import SignalReader
 from rmlink_connector.discovery import Device, discover
 from rmlink_connector.local_service import LocalService, _rotate_log
 from rmlink_connector.service import Connector
 from rmlink_connector.state import State
 from rmlink_connector.subscriptions import Subscriptions
-from rmlink_connector.tui import shell, view
 
 ID_A = '50787d15a924'
 ID_B = 'b81f3fc30470'
@@ -238,38 +236,6 @@ class ClientResponsivenessTests(unittest.TestCase):
         with patch('rmlink_connector.controller.threading.Thread') as thread_cls:
             self.assertIsNone(signal.sample(busy_wifi))
         thread_cls.assert_not_called()
-
-    def test_shell_navigation_does_not_refetch_status_or_metrics_per_keypress(self):
-        device = dict(device_id=ID_A, connected=True, transport='usb')
-        controller = MagicMock()
-        controller.runtime.status.return_value = dict(version='0.3.7', devices=[device])
-        controller.default_device.return_value = ID_A
-        controller.try_select.return_value = (device, [device], 'ok')
-        controller.metrics.return_value = dict(rates=dict(rx_bps=0, tx_bps=0))
-
-        terminal = MagicMock()
-        terminal.vt = True
-        terminal.size.return_value = os.terminal_size((88, 28))
-        terminal.screen.return_value = contextlib.nullcontext()
-        # Move cursor 4 times without any idle tick -> must only fetch once on startup!
-        terminal.key.side_effect = ['down', 'down', 'right', 'left', 'q']
-        with patch('rmlink_connector.tui.dashboard', return_value=[]):
-            self.assertEqual(shell(controller, terminal), 0)
-        self.assertEqual(controller.runtime.status.call_count, 1)
-        self.assertEqual(controller.metrics.call_count, 1)
-
-    def test_static_menu_and_view_do_not_redraw_on_idle_timeout(self):
-        terminal = Terminal(no_color=True, stream=io.StringIO())
-        terminal.size = lambda: os.terminal_size((80, 24))
-        with patch.object(terminal, 'draw', wraps=terminal.draw) as draw, patch.object(
-                terminal, 'key', side_effect=['', '', '', 'q']):
-            self.assertIsNone(terminal.menu('测试菜单', [('1', '项一')]))
-        self.assertEqual(draw.call_count, 1)
-
-        with patch.object(terminal, 'draw', wraps=terminal.draw) as draw, patch.object(
-                terminal, 'key', side_effect=['', '', '', 'q']):
-            self.assertIsNone(view(terminal, '测试详情', {'状态': '正常'}))
-        self.assertEqual(draw.call_count, 1)
 
     def test_log_rotation_moves_oversized_log_to_backup(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -1,5 +1,6 @@
 """Native wired transport for the same Broker and enhanced target engine."""
 import asyncio
+import logging
 import time
 from rmlink_native_usb import UsbClient
 from .telemetry import Traffic
@@ -45,11 +46,20 @@ class UsbTransport:
         return data
     async def close_capture_stream(self):
         if self.client and getattr(self.client,'streaming',False):
-            await asyncio.to_thread(self.client.stop_stream)
-            if self.stream_pending:await asyncio.gather(*self.stream_pending,return_exceptions=True)
+            try:
+                await asyncio.to_thread(self.client.stop_stream)
+            finally:
+                # Even a failed stop can leave a WinUSB reader using the handle.
+                if self.stream_pending:
+                    await asyncio.gather(*self.stream_pending, return_exceptions=True)
             await asyncio.to_thread(self.client.close_stream)
     async def close(self):
-        await self.close_capture_stream()
+        try:
+            await self.close_capture_stream()
+        except OSError as exc:
+            # An unplugged probe cannot acknowledge stop or restore alternate 0.
+            # Finish local teardown so the connector can replace the dead broker.
+            logging.warning('USB stream teardown failed for %s: %s', self.serial, exc)
         if self.pending:await asyncio.gather(*self.pending,return_exceptions=True)
         if self.client:await asyncio.to_thread(self.client.close)
         self.client=None

@@ -76,19 +76,21 @@ def main():
 
         tag = '-' + args.connector_tag if args.connector_tag else ''
         dist = ROOT / 'artifacts/build' / ('connector' + tag) / 'dist'
-        for file in ('rmlink.exe', 'RMLinkConnector.exe', 'Hotspot.ps1'):
+        for file in ('rmlink.exe', 'RMLinkConnector.exe', 'RMLinkConsole.exe', 'Hotspot.ps1'):
             add('bin/' + file, dist / file)
         internal_dir = dist / '_internal'
         if internal_dir.is_dir():
             for item in sorted(internal_dir.rglob('*')):
                 if item.is_file():
                     add('bin/_internal/' + item.relative_to(internal_dir).as_posix(), item)
+        if not (payload / 'bin/_internal/rmlink_web_assets/index.html').is_file():
+            raise RuntimeError('Web Console assets are missing; rebuild the connector first')
         version = subprocess.check_output([str(payload / 'bin/rmlink.exe'), '--version'], text=True).strip()
         if version != 'RMLink ' + __version__:
             raise RuntimeError('Client is stale; rebuild the connector first')
-        for file in ('Manage-Installation.ps1', 'Register-Command.ps1', 'Start-Service.ps1'):
+        for file in ('Manage-Installation.ps1', 'Register-Command.ps1', 'Start-Service.ps1', 'rmlink.ico'):
             add(file, ROOT / 'host/distribution' / file)
-        for file in ('lan-040.md', 'terminal-client.md', 'current-direction.md', 'shared-target-package.md', 'windows-installer.md'):
+        for file in ('user-guide.md', 'lan-040.md', 'terminal-client.md', 'current-direction.md', 'shared-target-package.md', 'windows-installer.md'):
             add('docs/' + file, ROOT / 'docs' / file)
         add('README.txt', ROOT / 'docs/windows-installer.md')
         for file in ('RMLink-LICENSE.txt', 'Python-LICENSE.txt', 'PyInstaller-COPYING.txt', 'Orbit-FlashAlgorithm-LICENSE.txt'):
@@ -102,7 +104,7 @@ def main():
             add('licenses/algorithms/' + file.name, file)
         if args.sign_command:
             # The installed applications must carry the same trusted signature as Setup.
-            for file in ('rmlink.exe', 'RMLinkConnector.exe'):
+            for file in ('rmlink.exe', 'RMLinkConnector.exe', 'RMLinkConsole.exe'):
                 subprocess.run([iscc, '/Q', '/S' + 'publisher=' + args.sign_command,
                                 '/DSignFile=' + str(payload / 'bin' / file),
                                 '/O' + str(workspace / 'signing'),

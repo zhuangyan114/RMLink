@@ -1,4 +1,4 @@
-"""Tests for GitHub Windows installer discovery, SHA256 validation, CLI update commands and TUI integration."""
+"""Tests for GitHub Windows installer discovery, SHA256 validation, and CLI update commands."""
 import base64
 import contextlib
 import hashlib
@@ -11,8 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-from rmlink_connector.cli import main, shell, ui_action
-from rmlink_connector.console import Terminal
+from rmlink_connector.cli import main, upgrade_client
 from rmlink_connector.firmware import FirmwareError
 from rmlink_connector.installer import (
     InstallerError,
@@ -21,7 +20,6 @@ from rmlink_connector.installer import (
     launch_installer,
     parse_sha256_text,
 )
-from rmlink_connector.tui import ExitForUpdate
 
 
 class FakeResponse:
@@ -229,7 +227,7 @@ class InstallerUpdateTests(unittest.TestCase):
         # Non-interactive install requires --yes.
         out = io.StringIO()
         with patch('rmlink_connector.local_service.LocalService.status', return_value=None), patch(
-                'rmlink_connector.tui.latest_installer_release', return_value=release), contextlib.redirect_stdout(out):
+                'rmlink_connector.cli.latest_installer_release', return_value=release), contextlib.redirect_stdout(out):
             self.assertEqual(main(['update', 'install', '--json']), 2)
         self.assertIn('--yes', json.loads(out.getvalue())['error'])
 
@@ -237,16 +235,16 @@ class InstallerUpdateTests(unittest.TestCase):
         out = io.StringIO()
         busy_status = dict(devices=[dict(device_id='aaaa', alias='工作台', owner='session-1')])
         with patch('rmlink_connector.local_service.LocalService.status', return_value=busy_status), patch(
-                'rmlink_connector.tui.latest_installer_release', return_value=release), contextlib.redirect_stdout(out):
+                'rmlink_connector.cli.latest_installer_release', return_value=release), contextlib.redirect_stdout(out):
             self.assertEqual(main(['update', 'install', '--yes', '--json']), 3)
         self.assertIn('活动调试会话', json.loads(out.getvalue())['error'])
 
-    def test_tui_firmware_menu_launches_chinese_wizard_and_exits_shell_cleanly(self):
+    def test_cli_upgrade_client_interactive_confirm_and_cancel(self):
         release = dict(
             repository='zhuangyan114/RMLink', version='0.9.0', tag='v0.9.0', prerelease=False,
             file='RMLink-0.9.0-windows-x64-setup-unsigned.exe', sha256='4' * 64, size=2 * 1024 * 1024,
             url='https://github.com/zhuangyan114/RMLink/releases/download/v0.9.0/RMLink-0.9.0-windows-x64-setup-unsigned.exe',
-            signed=False, current_version='0.3.5', update_available=True, up_to_date=False,
+            signed=False, current_version='0.5.0', update_available=True, up_to_date=False,
         )
         with tempfile.TemporaryDirectory() as tmp:
             controller = MagicMock()
@@ -254,34 +252,24 @@ class InstallerUpdateTests(unittest.TestCase):
             controller.runtime.directory = Path(tmp)
             controller.runtime.status.return_value = None
             controller.preferences.return_value = {}
-            terminal = Terminal(no_color=True, stream=io.StringIO())
-            terminal.tty = True
-            terminal.size = lambda: os.terminal_size((100, 28))
 
-            # Cancel at confirmation page -> never downloads or launches.
-            with patch.object(terminal, 'key', side_effect=['5', 'q', 'q']), patch(
-                    'rmlink_connector.tui.latest_installer_release', return_value=release), patch(
-                    'rmlink_connector.tui.download_installer', side_effect=AssertionError('Should not download')):
-                ui_action(4, controller, terminal)
-            self.assertIn('确认下载并启动中文安装向导', terminal.stream.getvalue())
+            # Decline at CLI confirmation -> never downloads or launches.
+            with patch('rmlink_connector.cli._is_interactive_cli', return_value=True), patch(
+                    'builtins.input', return_value='n'), patch(
+                    'rmlink_connector.cli.latest_installer_release', return_value=release), patch(
+                    'rmlink_connector.cli.download_installer', side_effect=AssertionError('Should not download')), contextlib.redirect_stderr(io.StringIO()):
+                result = upgrade_client(controller, silent=False, launch=True)
+            self.assertEqual(result['state'], 'cancelled')
 
-            # Confirm with Enter -> downloads, launches wizard (silent=False), and raises ExitForUpdate.
+            # Confirm with 'y' -> downloads and launches Chinese wizard (silent=False).
             downloaded = dict(release, path=str(Path(tmp) / release['file']), bytes=4096, cached=False)
-            with patch.object(terminal, 'key', side_effect=['5', 'enter']), patch(
-                    'rmlink_connector.tui.latest_installer_release', return_value=release), patch(
-                    'rmlink_connector.tui.download_installer', return_value=downloaded), patch(
-                    'rmlink_connector.tui.launch_installer', return_value=dict(
+            with patch('rmlink_connector.cli._is_interactive_cli', return_value=True), patch(
+                    'builtins.input', return_value='y'), patch(
+                    'rmlink_connector.cli.latest_installer_release', return_value=release), patch(
+                    'rmlink_connector.cli.download_installer', return_value=downloaded), patch(
+                    'rmlink_connector.cli.launch_installer', return_value=dict(
                         state='installer_launched', path=downloaded['path'], silent=False,
-                        message='中文安装向导将在控制台退出后自动打开')) as launch:
-                with self.assertRaises(ExitForUpdate):
-                    ui_action(4, controller, terminal)
+                        message='中文安装向导将在控制台退出后自动打开')) as launch, contextlib.redirect_stderr(io.StringIO()):
+                result = upgrade_client(controller, silent=False, launch=True)
+            self.assertEqual(result['state'], 'installer_launched')
             launch.assert_called_once_with(downloaded['path'], expected_sha256=downloaded['sha256'], silent=False)
-
-            # Shell catches ExitForUpdate and exits cleanly with status 0.
-            controller.runtime.status.return_value = None
-            out = io.StringIO()
-            with patch.object(terminal, 'screen', return_value=contextlib.nullcontext()), patch.object(
-                    terminal, 'key', side_effect=['5']), patch(
-                    'rmlink_connector.tui.ui_action', side_effect=ExitForUpdate('中文安装向导即将打开')), contextlib.redirect_stdout(out):
-                self.assertEqual(shell(controller, terminal), 0)
-            self.assertIn('中文安装向导即将打开', out.getvalue())

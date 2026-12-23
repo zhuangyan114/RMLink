@@ -14,7 +14,7 @@ $bin = Join-Path $directory 'bin'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 function Get-InstalledProcesses {
-    Get-Process -Name rmlink,RMLinkConnector -ErrorAction SilentlyContinue | Where-Object {
+    Get-Process -Name rmlink,RMLinkConsole,RMLinkConnector -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and $_.Path.StartsWith($bin + '\', [StringComparison]::OrdinalIgnoreCase)
     }
 }
@@ -90,7 +90,7 @@ function Remove-CommandPath {
 try {
     if ($Action -eq 'Prepare') {
         $processes = @(Get-InstalledProcesses)
-        if ($processes | Where-Object { $_.ProcessName -eq 'rmlink' }) {
+        if ($processes | Where-Object { $_.ProcessName -in @('rmlink','RMLinkConsole') }) {
             throw 'Close the RMLink console before continuing.'
         }
         if ($processes) {

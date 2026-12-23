@@ -1,6 +1,7 @@
 # Separate upstream checkouts and local-only generated/device data.
 /reference/
 /artifacts/
+/外壳/
 /.vscode/
 /.codegraph/
 **/.codegraph/

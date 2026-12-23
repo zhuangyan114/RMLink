@@ -48,9 +48,15 @@ def main():
     firmware,receipt,firmware_version=select_firmware(ROOT)
     files={}
     def add(destination,source):files[destination]=source.read_bytes()
-    add('bin/RMLinkConnector.exe',ROOT/'artifacts/build/connector/dist/RMLinkConnector.exe')
-    add('bin/rmlink.exe',ROOT/'artifacts/build/connector/dist/rmlink.exe')
+    dist=ROOT/'artifacts/build/connector/dist'
+    add('bin/RMLinkConnector.exe',dist/'RMLinkConnector.exe')
+    add('bin/rmlink.exe',dist/'rmlink.exe')
+    add('bin/RMLinkConsole.exe',dist/'RMLinkConsole.exe')
     add('bin/Hotspot.ps1',ROOT/'host/distribution/Hotspot.ps1')
+    internal_dir=dist/'_internal'
+    if internal_dir.is_dir():
+        for item in sorted(internal_dir.rglob('*')):
+            if item.is_file():add('bin/_internal/'+item.relative_to(internal_dir).as_posix(),item)
     add('docs/terminal-client.md',ROOT/'docs/terminal-client.md')
     add('docs/ota-upgrade.md',ROOT/'docs/ota-upgrade.md')
     add('docs/ota-acceptance-20261017.md',ROOT/'docs/ota-acceptance-20261017.md')

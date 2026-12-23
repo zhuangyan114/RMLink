@@ -117,13 +117,19 @@ static void job(bool reset_after,unsigned stop) {
     uint8_t request[512]={0x82,1};put(request+2,123);put(request+6,last_sector);put(request+10,sizeof(image));memset(request+14,0x42,32);
     request[46]=0xa5;request[47]=reset_after;command(request,48);
     assert(rmlink_target_locked() && !rmlink_target_select(rmlink_target_find(1)));
+    if(stop==5) {
+        request[1]=11;command(request,6);
+        while(rmlink_flash_run())assert(ticks<10000000);
+        assert(erases==1 && !buffer_writes && !programs && rmlink_target_locked());
+    }
     for(uint32_t offset=0;offset<sizeof(image);) {
         unsigned n=sizeof(image)-offset;if(n>RMLINK_PACKET_SIZE-16)n=RMLINK_PACKET_SIZE-16;
         request[1]=2;put(request+6,offset);request[10]=n;request[11]=n>>8;
         put(request+12,crc(image+offset,n));memcpy(request+16,image+offset,n);command(request,n+16);offset+=n;
     }
-    request[1]=3;command(request,6);assert(!erases && !programs);
-    request[1]=4;command(request,6);
+    request[1]=3;command(request,6);
+    if(stop==5)stop=0;
+    else {assert(!erases && !programs);request[1]=4;command(request,6);}
     if(stop==1) {request[1]=6;command(request,6);}
     if(stop==2) {
         rmlink_flash_closed(2,7);
@@ -165,6 +171,10 @@ int main(void) {
         assert(!erases && !programs && requested_clock==clocks[ci]);
       }
       requested_clock=8000000;clock_changes=0;
+      configure(id);high_clock_fault=true;job(false,5);
+      assert(response[3]==RM_FLASH_COMPLETE && erases==2 && !resets && programs==sizeof(image)/page+1);
+      assert(!memcmp(flash+last_sector-0x08000000,image,sizeof(image)));
+      clock_changes=0;
       configure(id);ram_failures=1;job(false,0);
       assert(response[3]==RM_FLASH_COMPLETE && erases==1 && recovery_calls==1 && clock_changes==0);
       assert(!memcmp(flash+last_sector-0x08000000,image,sizeof(image)));

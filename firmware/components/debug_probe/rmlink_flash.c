@@ -29,6 +29,11 @@ static struct {
     uint8_t recovery_state,retry_attempt;
     uint32_t reg_ids[9],reg_values[9],call_pc,demcr;
     uint8_t digest[32],*image;
+    /* Only this immutable, SHA-checked prefix may feed ProgramPage. */
+    uint32_t sealed,uploaded,manifest,scan,scan_end;
+    uint8_t changed[32],expected[32],sector_count;
+    uint64_t compare_us,upload_start;
+    bool pipeline;
     bool cancel,call_done,touched,reset_after,restore_demcr;
     bool downgraded,recovery_erase,mass_erased,erasing_mass;
     uint64_t phase_start,start,end,call_deadline,reset_at,timings[7];
@@ -49,7 +54,30 @@ static void phase(uint8_t state) {
     if(index>=0)s.timings[index]+=now-s.phase_start;
     s.state=state;s.phase_start=now;s.step=0;
 }
-bool rmlink_flash_busy(void) {return s.state>=RM_FLASH_PREFLIGHT && s.state<=RM_FLASH_RESET;}
+bool rmlink_flash_busy(void) {
+    return (s.state>=RM_FLASH_PREFLIGHT && s.state<=RM_FLASH_RESET) ||
+           (s.state>=RM_FLASH_WAIT_SECTOR && s.state<=RM_FLASH_WAIT_PLAN);
+}
+bool rmlink_flash_pipeline_active(void) {
+    return s.pipeline && rmlink_flash_busy();
+}
+static bool uploading(void) {
+    return rmlink_flash_pipeline_active() && s.upload_start && !s.cancel && s.sealed<s.length;
+}
+/* Map bits follow the physical sectors in this job, including a partial
+ * device range. Matched sectors already contain the halted target's bytes. */
+static uint32_t next_changed(uint32_t offset) {
+    if(!s.manifest)return offset;
+    unsigned bit=0;
+    for(unsigned i=0;i<P->sector_count;i++) {
+        uint32_t address=P->sectors[i].address;
+        if(address<s.address)continue;
+        if(address-s.address>=s.length)break;
+        if(address-s.address>=offset && (s.changed[bit/8]&(1u<<(bit%8))))return address-s.address;
+        bit++;
+    }
+    return s.length;
+}
 static bool rd(uint32_t a,uint32_t *v) {
     uint8_t b[4];s.error_address=a;if(!io.read(a,b,4))return false;*v=u32(b);return true;
 }
@@ -105,7 +133,8 @@ static enum ram_write_result write_ram(uint32_t address,const uint8_t *data,size
         if(!select_sector())goto done;
         s.recovery_address=s.address+s.sector_start;
         s.recovery_size=s.sector_end-s.sector_start;
-        s.offset=s.sector_start;s.programmed=s.sector_start;
+        s.programmed-=s.offset-s.sector_start;
+        s.offset=s.sector_start;
         s.buffer_offset=0;s.recovery_erase=true;
         s.sector_recovery_start=io.now();
         phase(RM_FLASH_ERASE);
@@ -244,8 +273,35 @@ bool rmlink_flash_run(void) {
             if((v>>28)>1)goto target;
             s.fp_count=((v>>4)&15)|((v>>8)&0x70);if(s.fp_count>32)goto target;s.step++;
         }else if(s.step<15+s.fp_count) {if(!wr(0xe0002008+4*(s.step-15),0))goto swd;s.step++;}
-        else phase(RM_FLASH_LOAD);
+        else phase(s.manifest?RM_FLASH_COMPARE:RM_FLASH_LOAD);
         break;
+    case RM_FLASH_COMPARE:
+        if(s.scan==s.scan_end) {
+            uint32_t size=rmlink_target_sector_size(s.address+s.scan);
+            if(!size || size>s.length-s.scan)goto target;
+            /* EXPECT_SECTOR temporarily stores each digest in its own cache
+             * slot. Save it before replacing the slot with target bytes. */
+            memcpy(s.expected,s.image+s.scan,32);
+            s.scan_end+=size;
+        }
+        n=s.scan_end-s.scan;if(n>sizeof(data))n=sizeof(data);
+        s.error_address=s.address+s.scan;
+        if(!io.read(s.error_address,s.image+s.scan,n))goto swd;
+        s.scan+=n;
+        if(s.scan==s.scan_end) {
+            uint8_t digest[32];
+            if(!io.sha256(s.image+s.offset,s.scan-s.offset,digest)) {
+                finish(RM_FLASH_FAILED,RM_FLASH_HASH);return true;
+            }
+            if(memcmp(s.expected,digest,32))s.changed[s.sector_count/8]|=1u<<(s.sector_count%8);
+            s.sector_count++;s.offset=s.scan;
+            if(s.scan==s.length) {
+                s.compare_us=io.now()-s.phase_start;
+                phase(RM_FLASH_WAIT_PLAN);
+            }
+        }
+        break;
+    case RM_FLASH_WAIT_PLAN:return false;
     case RM_FLASH_LOAD:
         if(s.code_offset<P->code_size) {
             n=P->code_size-s.code_offset;if(n>32)n=32;
@@ -261,7 +317,7 @@ bool rmlink_flash_run(void) {
         if(!s.step) {
             if(!select_sector())goto target;
             s.flags|=1;
-            s.erasing_mass=whole_image() && !s.mass_erased && !s.recovery_erase;
+            s.erasing_mass=!s.pipeline && whole_image() && !s.mass_erased && !s.recovery_erase;
             if(s.erasing_mass) {call_begin(P->erase_chip,s.address,s.length,0x524d4c4b,3);}
             else {
                 call_begin(P->erase,s.address+s.offset,0,0,1);
@@ -272,8 +328,13 @@ bool rmlink_flash_run(void) {
             s.erase_operations++;
             if(s.erasing_mass) {s.erased=P->sector_count;s.mass_erased=true;}
             else if(!s.recovery_erase)s.erased++;
-            s.recovery_erase=false;s.buffer_offset=0;phase(RM_FLASH_PROGRAM);
+            s.recovery_erase=false;s.buffer_offset=0;
+            phase(s.pipeline && s.sealed<s.sector_end?RM_FLASH_WAIT_SECTOR:RM_FLASH_PROGRAM);
         }
+        break;
+    case RM_FLASH_WAIT_SECTOR:
+        if(s.sealed<s.sector_end)return false; /* Sleep until packet or deadline. */
+        phase(RM_FLASH_PROGRAM);
         break;
     case RM_FLASH_PROGRAM:
         if(s.buffer_offset<PAGE) {
@@ -293,6 +354,7 @@ bool rmlink_flash_run(void) {
         if(s.sector_recovery_start && s.offset>=s.sector_end) {
             s.recovery_us+=io.now()-s.sector_recovery_start;s.sector_recovery_start=0;
         }
+        if(s.offset==s.sector_end)s.offset=next_changed(s.offset);
         phase(s.offset<s.length?((s.mass_erased || s.offset<s.sector_end)?RM_FLASH_PROGRAM:RM_FLASH_ERASE):RM_FLASH_VERIFY);
         break;
     case RM_FLASH_VERIFY:
@@ -330,7 +392,7 @@ size_t rmlink_flash_command(uint8_t transport,uint32_t session,const uint8_t *r,
     if(len<2 || capacity<64 || capacity>RMLINK_PACKET_SIZE || len>capacity)return 3;
     if(!r[1]) {
         out[2]=0;out[3]=P->id==1?1:2;out[4]=P->id;w32(out+5,P->flash_size);out[9]=(uint8_t)PAGE;out[10]=(uint8_t)(PAGE>>8);
-        out[11]=(uint8_t)(capacity-16);out[12]=(capacity-16)>>8;out[13]=(P->erase_chip!=UINT32_MAX?15:7)|16|32;return 14;
+        out[11]=(uint8_t)(capacity-16);out[12]=(capacity-16)>>8;out[13]=(P->erase_chip!=UINT32_MAX?15:7)|16|32|64|128;return 14;
     }
     if(!rmlink_owner_matches(owner,transport,session) ||
        (s.session && (s.session!=session || s.transport!=transport))) {out[2]=RM_FLASH_OWNER;return 3;}
@@ -359,13 +421,14 @@ size_t rmlink_flash_command(uint8_t transport,uint32_t session,const uint8_t *r,
     if(id!=s.id || !s.state) {out[2]=RM_FLASH_STATE;return 3;}
     if(r[1]==5) { /* STATUS: fixed 46 bytes fits native USB64. */
         out[2]=0;out[3]=s.state;out[4]=s.error;out[5]=s.flags;w32(out+6,s.id);
-        w32(out+10,s.address);w32(out+14,s.length);w32(out+18,s.received);w32(out+22,s.erased);
+        w32(out+10,s.address);w32(out+14,s.length);w32(out+18,s.uploaded);w32(out+22,s.erased);
         w32(out+26,s.programmed);w32(out+30,s.verified);
         w64(out+34,s.start?(rmlink_flash_busy()?io.now():s.end)-s.start:0);w32(out+42,s.error_address);return 46;
     }
     if(r[1]==9) {
         out[2]=0;int index=timing_index(s.state);
         for(unsigned i=0;i<7;i++)w64(out+3+i*8,s.timings[i]+((int)i==index?io.now()-s.phase_start:0));
+        if(uploading())w64(out+3,io.now()-s.upload_start);
         return 59;
     }
     if(r[1]==10) {
@@ -382,28 +445,81 @@ size_t rmlink_flash_command(uint8_t transport,uint32_t session,const uint8_t *r,
         else if(s.state==RM_FLASH_UPLOAD || s.state==RM_FLASH_READY)finish(RM_FLASH_CANCELLED,RM_FLASH_CANCEL);
         else {out[2]=RM_FLASH_STATE;return 3;}out[2]=0;return 3;
     }
+    if(r[1]==RM_FLASH_EXPECT_SECTOR) {
+        if(s.state!=RM_FLASH_UPLOAD || s.received || s.manifest==s.length) {out[2]=RM_FLASH_STATE;return 3;}
+        uint32_t size=rmlink_target_sector_size(s.address+s.manifest);
+        if(len<42 || u32(r+6)!=s.manifest || size<32 || size>s.length-s.manifest)return 3;
+        memcpy(s.image+s.manifest,r+10,32);
+        s.manifest+=size;out[2]=0;return 3;
+    }
+    if(r[1]==RM_FLASH_PLAN) {
+        if(s.state!=RM_FLASH_WAIT_PLAN || s.cancel) {out[2]=RM_FLASH_STATE;return 3;}
+        out[2]=0;w32(out+3,s.id);out[7]=s.sector_count;
+        memcpy(out+8,s.changed,32);w64(out+40,s.compare_us);return 48;
+    }
+    if(r[1]==RM_FLASH_START_PIPELINE && s.state==RM_FLASH_WAIT_PLAN) {
+        /* Do not erase until the host has accepted the exact change map. */
+        if(s.cancel || len<38 || memcmp(r+6,s.changed,32))return 3;
+        s.offset=s.sealed=s.received=next_changed(0);
+        if(s.offset==s.length) {
+            uint8_t digest[32];
+            if(!io.sha256(s.image,s.length,digest) || memcmp(digest,s.digest,32)) {
+                finish(RM_FLASH_FAILED,RM_FLASH_HASH);out[2]=RM_FLASH_HASH;return 3;
+            }
+            s.verified=s.length;s.flags|=2;phase(RM_FLASH_RESET);
+        }else {
+            s.upload_start=io.now();phase(RM_FLASH_LOAD);
+        }
+        out[2]=0;return 3;
+    }
     if(r[1]==2) {
-        if(s.state!=RM_FLASH_UPLOAD) {out[2]=RM_FLASH_STATE;return 3;}
+        if(s.manifest && !uploading()) {out[2]=RM_FLASH_STATE;return 3;}
+        if(s.state!=RM_FLASH_UPLOAD && !uploading()) {out[2]=RM_FLASH_STATE;return 3;}
         if(len<16)return 3;
         uint32_t offset=u32(r+6);size_t n=r[10]|(size_t)r[11]<<8;
         if(!n || n>capacity-16 || len<16+n || offset>s.length || n>s.length-offset || offset>s.received)return 3;
         if(crc32(r+16,n)!=u32(r+12)) {out[2]=RM_FLASH_CRC;return 3;}
         if(offset<s.received) {if(n>s.received-offset || memcmp(s.image+offset,r+16,n))return 3;}
-        else {memcpy(s.image+offset,r+16,n);s.received+=n;}
+        else {
+            if(s.manifest && offset+n>s.sealed+rmlink_target_sector_size(s.address+s.sealed))return 3;
+            memcpy(s.image+offset,r+16,n);s.received+=n;s.uploaded+=n;
+        }
         out[2]=0;w32(out+3,s.received);return 7;
     }
+    if(r[1]==RM_FLASH_SEAL_SECTOR) {
+        if(!uploading()) {out[2]=RM_FLASH_STATE;return 3;}
+        uint32_t n=rmlink_target_sector_size(s.address+s.sealed);
+        /* The last sector is released only by the full-image SEAL. */
+        if(len<42 || u32(r+6)!=s.sealed || !n || n>=s.length-s.sealed || n>s.received-s.sealed)return 3;
+        uint32_t next=next_changed(s.sealed+n);
+        if(s.manifest && (next==s.length || s.received!=s.sealed+n))return 3;
+        uint8_t digest[32];
+        if(!io.sha256(s.image+s.sealed,n,digest) || memcmp(digest,r+10,32)) {
+            finish(RM_FLASH_FAILED,RM_FLASH_HASH);out[2]=RM_FLASH_HASH;return 3;
+        }
+        s.sealed=next;if(s.manifest)s.received=next;
+        out[2]=0;return 3;
+    }
     if(r[1]==3) {
-        if(s.state!=RM_FLASH_UPLOAD || s.received!=s.length) {out[2]=RM_FLASH_STATE;return 3;}
+        if(s.manifest && (!uploading() || s.received!=s.sealed+rmlink_target_sector_size(s.address+s.sealed)
+            || next_changed(s.received)!=s.length)) {out[2]=RM_FLASH_STATE;return 3;}
+        if((s.state!=RM_FLASH_UPLOAD && !uploading()) || (!s.manifest && s.received!=s.length)) {out[2]=RM_FLASH_STATE;return 3;}
         uint8_t digest[32];if(!io.sha256(s.image,s.length,digest) || memcmp(digest,s.digest,32)) {
             finish(RM_FLASH_FAILED,RM_FLASH_HASH);out[2]=RM_FLASH_HASH;return 3;
         }
-        phase(RM_FLASH_READY);out[2]=0;return 3;
+        if(s.pipeline) {s.sealed=s.length;s.timings[0]=io.now()-s.upload_start;}
+        else phase(RM_FLASH_READY);
+        out[2]=0;return 3;
     }
-    if(r[1]==4) {
-        if(s.state!=RM_FLASH_READY) {out[2]=RM_FLASH_STATE;return 3;}
+    if(r[1]==4 || r[1]==RM_FLASH_START_PIPELINE || r[1]==RM_FLASH_START_COMPARE) {
+        bool pipeline=r[1]!=4;
+        if(r[1]==RM_FLASH_START_COMPARE?s.manifest!=s.length:s.manifest!=0) {out[2]=RM_FLASH_STATE;return 3;}
+        if(pipeline?(s.state!=RM_FLASH_UPLOAD || s.received):s.state!=RM_FLASH_READY) {out[2]=RM_FLASH_STATE;return 3;}
         if(!may_start) {out[2]=RM_FLASH_BUSY;return 3;}
+        s.pipeline=pipeline;
         s.requested_clock_hz=io.swj_clock?io.swj_clock(0):0;
-        s.start=io.now();phase(RM_FLASH_PREFLIGHT);out[2]=0;return 3;
+        s.start=io.now();if(!s.manifest)s.upload_start=s.start;
+        phase(RM_FLASH_PREFLIGHT);out[2]=0;return 3;
     }
     return 3;
 }

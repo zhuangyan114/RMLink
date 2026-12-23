@@ -10,6 +10,7 @@ import time
 from . import __version__
 from .client import RMLinkError
 from .firmware import repository_name
+from .hotspot import inspect_hotspot
 from .local_service import ClientError, LocalService, run_powershell_script
 from .telemetry import Rates, RSSI_TTL, valid_rssi
 
@@ -182,19 +183,7 @@ class Controller:
         return result
 
     def hotspot(self):
-        if os.name != 'nt':
-            return dict(supported=False, message='请在电脑网络设置中开启 2.4 GHz 热点')
-        script = (Path(sys.executable).parent / 'Hotspot.ps1' if getattr(sys, 'frozen', False) else
-                  Path(__file__).resolve().parents[1] / 'distribution' / 'Hotspot.ps1')
-        result = run_powershell_script(script)
-        if result.returncode:
-            raise ClientError('无法读取电脑热点状态，请在 Windows 网络设置中检查')
-        data = json.loads(result.stdout.lstrip('\ufeff'))
-        data['message'] = ('电脑热点已开启，请确认使用 2.4 GHz 频段' if data.get('connected') else
-                           '请在 Windows 设置 → 网络和 Internet → 移动热点中开启 2.4 GHz 热点')
-        data['band'] = {'TwoPointFourGigahertz': '2.4 GHz', 'FiveGigahertz': '5 GHz', 'Auto': '自动'}.get(
-            data.get('band'), data.get('band'))
-        return data
+        return inspect_hotspot()
 
     def diagnose(self):
         status = self.runtime.status()

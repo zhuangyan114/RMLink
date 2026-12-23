@@ -7,6 +7,7 @@ import unittest
 import zlib
 from test_flash_service import AlgorithmTarget,upload
 from rmlink_connector.flash import FlashProgrammer,FlashJobError
+from rmlink_connector.target_pack import resolve_target
 
 
 class ProbeTarget(AlgorithmTarget):
@@ -64,7 +65,160 @@ class ProbeTarget(AlgorithmTarget):
         return reply
 
 
+class PipelineProbe(ProbeTarget):
+    def __init__(self,capacity=512):
+        super().__init__(capacity)
+        self.starts=0;self.seals=[];self.finished_upload=False;self.cancel_on_batch=None
+
+    async def packet(self,p,priority='control'):
+        sub=p[1]
+        if sub==0:
+            return b'\x82\x00\x00'+struct.pack('<BBIHHB',1,1,65536,1024,self.packet_size-16,7|64)
+        if sub in (11,12):
+            assert int.from_bytes(p[2:6],'little')==self.operation
+            if sub==11:
+                assert not self.staged and not self.starts and len(p)==6
+                self.starts+=1;self.commits+=1;self.steps=[5]
+                if self.lost_commit_response:raise ConnectionError('Lost pipeline acknowledgement')
+            else:
+                offset=len(self.seals)*1024
+                assert self.starts and len(self.staged)==offset+1024<self.length
+                assert struct.unpack_from('<I',p,6)[0]==offset
+                assert p[10:]==hashlib.sha256(self.staged[offset:]).digest()
+                self.seals.append(len(self.staged))
+            return bytes([0x82,sub,0])
+        assert sub!=4
+        if sub==2:
+            assert self.starts and not self.finished_upload
+            if self.cancel_on_batch:self.cancel_on_batch()
+        reply=await super().packet(p,priority)
+        if sub==3:
+            self.finished_upload=True;self.steps=[8,10]
+        return reply
+
+
+def stage_pipeline(f,data):
+    f.stage(dict(action='begin',byte_length=len(data),sha256=hashlib.sha256(data).hexdigest(),sector_pipeline=True))
+    for at in range(0,len(data),4096):
+        f.stage(dict(action='chunk',offset=at,data=data[at:at+4096].hex()))
+
+
 class BufferedFlashTests(unittest.IsolatedAsyncioTestCase):
+    async def test_incremental_offsets_and_wire_counts_across_skipped_sectors(self):
+        target=PipelineProbe(64);target.profile=resolve_target('STM32F407IG')
+        f=FlashProgrammer(target)
+        stage_pipeline(f,b'a'*262144)
+        sectors=target.profile['sectors'][:6]
+        changed=[sectors[1],sectors[4]]
+        frames=list(f.upload_frames(123,48,True,changed))
+        self.assertEqual(frames[-1][2],81920)
+        self.assertEqual([struct.unpack_from('<I',p,6)[0] for p,ack,n in frames if p[1]==12],[16384])
+        for p,ack,n in frames:
+            if p[1]!=2:continue
+            offset=struct.unpack_from('<I',p,6)[0]
+            self.assertTrue(16384<=offset<32768 or 65536<=offset<131072)
+            self.assertEqual(struct.unpack_from('<I',ack,3)[0],offset+len(p)-16)
+        self.assertEqual(list(f.upload_frames(123,48,True,[])),[])
+
+    async def test_incremental_identical_and_invalid_plan_never_send_image(self):
+        class CompareProbe(ProbeTarget):
+            async def packet(self,p,priority='control'):
+                sub=p[1]
+                if sub==0:return (await super().packet(p))[:-1]+bytes([7|64|128])
+                if sub==13:
+                    assert p[10:]==hashlib.sha256(b'a'*1024).digest()
+                    self.offsets.append(struct.unpack_from('<I',p,6)[0])
+                if sub==14:self.steps=[14,15]
+                if sub==15:return b'\x82\x0f\0'+struct.pack('<IB32sQ',self.operation,3,self.mask,123)
+                if sub==11:
+                    assert p[6:]==bytes(32)
+                    self.starts+=1;self.steps=[10]
+                assert sub not in (2,3,4,12)
+                if sub==5:
+                    state=self.steps.pop(0) if len(self.steps)>1 else self.steps[0]
+                    done=state==10
+                    return b'\x82\x05\0'+struct.pack('<BBBIIIIIIIQI',state,0,2 if done else 0,self.operation,
+                        self.address,self.length,0,0,0,self.length if done else 0,1000,0)
+                return await super().packet(p,priority)
+        for invalid in (False,True):
+            target=CompareProbe();target.offsets=[];target.starts=0;target.mask=bytes([8 if invalid else 0])
+            f=FlashProgrammer(target)
+            data=b'a'*3072
+            f.stage(dict(action='begin',byte_length=len(data),sha256=hashlib.sha256(data).hexdigest(),skip_unchanged=True))
+            f.stage(dict(action='chunk',offset=0,data=data.hex()))
+            if invalid:
+                with self.assertRaisesRegex(ValueError,'sector plan'):await f.commit()
+                self.assertEqual(target.starts,0);self.assertEqual(target.cancel_calls,1)
+            else:
+                r=await f.commit()
+                self.assertEqual(r['verification'],'probe_sha256')
+                self.assertEqual(r['upload_packets'],0);self.assertEqual(r['skipped_sectors'],3)
+                self.assertEqual(target.starts,1)
+            self.assertEqual(target.offsets,[0,1024,2048])
+
+    async def test_incremental_falls_back_to_supported_pipeline_before_start(self):
+        target=PipelineProbe();f=FlashProgrammer(target)
+        data=b'a'*2048
+        f.stage(dict(action='begin',byte_length=len(data),sha256=hashlib.sha256(data).hexdigest(),skip_unchanged=True))
+        f.stage(dict(action='chunk',offset=0,data=data.hex()))
+        result=await f.commit()
+        self.assertFalse(result['skip_unchanged'])
+        self.assertEqual(result['programmed_bytes'],len(data))
+        self.assertEqual(target.starts,1)
+
+    async def test_pipeline_starts_before_data_and_seals_each_sector_in_order(self):
+        for capacity in (64,512):
+            target=PipelineProbe(capacity);f=FlashProgrammer(target)
+            data=b'a'*1024+b'b'*1024+b'c'*1024
+            stage_pipeline(f,data)
+            result=await f.commit()
+            self.assertTrue(result['sector_pipeline'] and result['verified'])
+            self.assertEqual(target.starts,1);self.assertEqual(target.seals,[1024,2048])
+            self.assertEqual(target.flash[:3072],data)
+            self.assertLessEqual(max(target.chunk_groups),8)
+
+    async def test_pipeline_uses_real_f407_and_h723_sector_boundaries(self):
+        for device,sizes in [('STM32F407IG',[16384]*4+[65536,131072]),('STM32H723VG',[131072]*2)]:
+            target=PipelineProbe();target.profile=resolve_target(device)
+            f=FlashProgrammer(target)
+            data=b''.join(bytes([i])*n for i,n in enumerate(sizes))
+            stage_pipeline(f,data)
+            frames=list(f.upload_frames(123,496,True))
+            self.assertEqual([p for p,_,_ in frames if p[1]==12],
+                [struct.pack('<BBII',0x82,12,123,sum(sizes[:i]))+hashlib.sha256(bytes([i])*n).digest()
+                 for i,n in enumerate(sizes[:-1])])
+            self.assertEqual(b''.join(p[16:] for p,_,_ in frames if p[1]==2),data)
+
+    async def test_requested_pipeline_on_old_firmware_uses_legacy_commit(self):
+        target=ProbeTarget();f=FlashProgrammer(target);stage_pipeline(f,b'a'*2048)
+        result=await f.commit()
+        self.assertFalse(result['sector_pipeline']);self.assertTrue(result['verified'])
+        self.assertEqual(target.commits,1)
+
+    async def test_pipeline_faults_cancel_without_replay_or_host_fallback(self):
+        for scenario in ('lost','bad_ack','cancel'):
+            target=PipelineProbe(64);f=FlashProgrammer(target);stage_pipeline(f,b'a'*2048)
+            target.lost_commit_response=scenario=='lost'
+            target.upload_bad_ack=scenario=='bad_ack'
+            if scenario=='cancel':target.cancel_on_batch=f.cancel
+            with self.assertRaises((RuntimeError,ConnectionError)):await f.commit()
+            self.assertEqual(target.starts,1);self.assertEqual(target.cancel_calls,1)
+            self.assertFalse(target.finished_upload);self.assertFalse(target.entries)
+            self.assertTrue(f.progress['write_completion_may_be_unknown'])
+            self.assertFalse(f.progress['verified'])
+            with self.assertRaises(ValueError):await f.commit()
+
+    async def test_staging_counts_only_new_bytes_and_checks_hash_before_start(self):
+        target=PipelineProbe();f=FlashProgrammer(target)
+        f.stage(dict(action='begin',byte_length=1024,sha256='0'*64,sector_pipeline=True))
+        def chunk(at,n):return f.stage(dict(action='chunk',offset=at,data='11'*n))['received_bytes']
+        self.assertEqual(chunk(100,924),924)
+        self.assertEqual(chunk(100,100),924)
+        with self.assertRaisesRegex(ValueError,'Conflicting'):f.stage(dict(action='chunk',offset=99,data='1122'))
+        self.assertEqual(chunk(0,101),1024)
+        with self.assertRaisesRegex(ValueError,'hash mismatch'):await f.commit()
+        self.assertEqual(target.starts,0)
+
     async def test_optional_recovery_snapshot_retains_one_commit_and_terminal_failure(self):
         for failed in (False,True):
             target=ProbeTarget();target.recovery_feature=True;target.swd_failure=failed

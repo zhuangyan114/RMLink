@@ -1,7 +1,17 @@
-"""Human-readable and JSON formatting helpers for the RMLink CLI and TUI."""
+"""Human-readable and JSON formatting helpers for the RMLink CLI."""
 import json
+import unicodedata
 
-from .console import safe_text
+
+def safe_text(value):
+    # Device aliases, hostnames and remote error strings are untrusted display data.
+    return ''.join(ch for ch in str(value) if unicodedata.category(ch) not in ('Cc', 'Cf', 'Cs'))
+
+
+def rate(value):
+    if value is None:
+        return '--'
+    return f'{value / 1024:.2f} KiB/s' if value < 1024 * 1024 else f'{value / 1024 / 1024:.2f} MiB/s'
 
 TRANSPORT_NAMES = {'auto': '自动', 'usb': 'USB', 'wifi': 'Wi-Fi'}
 
@@ -82,7 +92,12 @@ LABELS = {
     'silent': '静默安装',
     'file': '文件名',
     'size': '文件大小',
-    'url': '下载地址',
+    'url': '地址',
+    'base_url': '控制台地址',
+    'api_port': '本地端口',
+    'opened': '已打开浏览器',
+    'expires_in': '链接有效期（秒）',
+    'is_24g': '2.4 GHz 频段',
     'repository': 'GitHub 仓库',
 }
 
